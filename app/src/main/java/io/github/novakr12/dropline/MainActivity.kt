@@ -516,7 +516,12 @@ class MainActivity : AppCompatActivity() {
 
     private fun sendCurrentClipboard(fp: String) {
         val cm = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-        val txt = cm.primaryClip?.getItemAt(0)?.coerceToText(this)?.toString().orEmpty()
+        val clip = cm.primaryClip
+        if (io.github.novakr12.dropline.ui.isSensitiveClip(clip)) {
+            showToast("Skipped sensitive clipboard item", true)
+            return
+        }
+        val txt = clip?.takeIf { it.itemCount > 0 }?.getItemAt(0)?.coerceToText(this)?.toString().orEmpty()
         if (txt.isEmpty()) {
             showToast("Clipboard is empty", true)
             return

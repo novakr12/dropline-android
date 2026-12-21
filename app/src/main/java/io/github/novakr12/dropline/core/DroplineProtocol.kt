@@ -137,11 +137,17 @@ object DroplineProtocol {
         put("reason", reason ?: JSONObject.NULL)
     }
 
-    fun clipboardPush(kind: String, size: Long, sha256: String): JSONObject = JSONObject().apply {
+    fun clipboardPush(
+        kind: String,
+        size: Long,
+        sha256: String,
+        copiedAtMs: Long = System.currentTimeMillis(),
+    ): JSONObject = JSONObject().apply {
         put("type", "clipboard_push")
         put("kind", kind)
         put("size", size)
         put("sha256", sha256)
+        put("copied_at_ms", copiedAtMs)
     }
 
     fun openUrl(url: String): JSONObject = JSONObject().apply {

@@ -16,6 +16,7 @@ import io.github.novakr12.dropline.core.ReceivedFileHandle
 import io.github.novakr12.dropline.core.TrustedPeer
 import io.github.novakr12.dropline.core.parseHostPort
 import io.github.novakr12.dropline.core.sanitizeRelPath
+import io.github.novakr12.dropline.core.selectBestNetworkIps
 import io.github.novakr12.dropline.core.sha256Hex
 import io.github.novakr12.dropline.core.validateOpenUrl
 import kotlinx.coroutines.CompletableDeferred
@@ -104,6 +105,29 @@ class ProtocolAndIdentityTest {
         assertNull(parseHostPort(""))
         assertNull(parseHostPort("[::1"))
         assertNull(parseHostPort("[::1]:99999"))
+    }
+
+    @Test
+    fun selectBestNetworkIps_ignoresVpnAndCellularAndPicksWifiAndTailscale() {
+        val mixed = listOf(
+            "tun0" to "10.64.0.5",
+            "wg0" to "10.8.0.2",
+            "rmnet_data0" to "10.123.45.67",
+            "tailscale0" to "100.107.170.65",
+            "wlan0" to "192.168.1.55",
+        )
+        val picked = selectBestNetworkIps(mixed)
+        assertEquals("192.168.1.55", picked.lanIp)
+        assertEquals("100.107.170.65", picked.tailscaleIp)
+
+        val onlyVpn = listOf(
+            "tun0" to "10.64.0.5",
+            "rmnet_data1" to "10.10.10.10",
+            "tun1" to "100.64.0.1",
+        )
+        val vpnPicked = selectBestNetworkIps(onlyVpn)
+        assertNull(vpnPicked.lanIp)
+        assertEquals("100.64.0.1", vpnPicked.tailscaleIp)
     }
 
     @Test

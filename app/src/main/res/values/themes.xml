@@ -16,4 +16,11 @@
         <item name="android:colorBackgroundCacheHint">@null</item>
         <item name="colorAccent">@color/dl_accent</item>
     </style>
+
+    <style name="Theme.Dropline.Transparent" parent="Theme.AppCompat.NoActionBar">
+        <item name="android:windowIsTranslucent">true</item>
+        <item name="android:windowBackground">@android:color/transparent</item>
+        <item name="android:backgroundDimEnabled">false</item>
+        <item name="android:windowAnimationStyle">@null</item>
+    </style>
 </resources>

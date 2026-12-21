@@ -15,6 +15,7 @@ import android.os.Environment
 import android.os.Handler
 import android.os.Looper
 import android.provider.MediaStore
+import android.widget.Toast
 import androidx.core.app.NotificationCompat
 import androidx.core.content.ContextCompat
 import io.github.novakr12.dropline.core.DroplineCallbacks
@@ -196,6 +197,38 @@ class DroplineApp : Application(), DroplineCallbacks {
 
     override fun onPaired(peerName: String) {
         postNotification("Dropline", "Paired with $peerName")
+    }
+
+    fun pushClipboardToBestPeer(text: String) {
+        val peers = engine.peers.value
+        val peer = peers.firstOrNull { it.paired && it.online } ?: peers.firstOrNull { it.paired }
+        if (peer == null) {
+            mainHandler.post {
+                Toast.makeText(this, "No paired Dropline device", Toast.LENGTH_SHORT).show()
+            }
+            return
+        }
+        appScope.launch {
+            runCatching { engine.sendClipboardText(peer.fingerprint, text) }
+                .onSuccess { link ->
+                    mainHandler.post {
+                        Toast.makeText(
+                            this@DroplineApp,
+                            "Sent clipboard to ${peer.name} (${link.label})",
+                            Toast.LENGTH_SHORT,
+                        ).show()
+                    }
+                }
+                .onFailure { err ->
+                    mainHandler.post {
+                        Toast.makeText(
+                            this@DroplineApp,
+                            err.message ?: "Failed to send clipboard",
+                            Toast.LENGTH_SHORT,
+                        ).show()
+                    }
+                }
+        }
     }
 
     private fun postNotification(

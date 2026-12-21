@@ -271,8 +271,7 @@ fun parseHostPort(raw: String, defaultPort: Int = DroplineConstants.DEFAULT_PORT
 }
 
 fun detectNetworkIps(): NetworkIps {
-    var lanIp: String? = null
-    var tsIp: String? = null
+    val candidates = mutableListOf<Pair<String, String>>()
     try {
         val interfaces = NetworkInterface.getNetworkInterfaces() ?: return NetworkIps(null, null)
         while (interfaces.hasMoreElements()) {
@@ -282,20 +281,55 @@ fun detectNetworkIps(): NetworkIps {
             while (addrs.hasMoreElements()) {
                 val addr = addrs.nextElement()
                 if (addr !is Inet4Address || addr.isLoopbackAddress) continue
-                val bytes = addr.address
-                val b0 = bytes[0].toInt() and 0xff
-                val b1 = bytes[1].toInt() and 0xff
                 val host = addr.hostAddress ?: continue
-                if (b0 == 100 && b1 in 64..127) {
-                    if (tsIp == null) tsIp = host
-                } else if (isPrivateIpv4(b0, b1)) {
-                    if (lanIp == null) lanIp = host
-                }
+                candidates.add(iface.name to host)
             }
         }
     } catch (_: Exception) {
     }
-    return NetworkIps(lanIp, tsIp)
+    return selectBestNetworkIps(candidates)
+}
+
+fun selectBestNetworkIps(candidates: List<Pair<String, String>>): NetworkIps {
+    var bestLan: Pair<Int, String>? = null
+    var tsIp: String? = null
+    for ((ifaceName, host) in candidates) {
+        val parts = host.split('.')
+        if (parts.size != 4) continue
+        val b0 = parts[0].toIntOrNull() ?: continue
+        val b1 = parts[1].toIntOrNull() ?: continue
+        val b2 = parts[2].toIntOrNull() ?: continue
+        val b3 = parts[3].toIntOrNull() ?: continue
+        if (b0 !in 0..255 || b1 !in 0..255 || b2 !in 0..255 || b3 !in 0..255) continue
+        if (b0 == 100 && b1 in 64..127) {
+            if (tsIp == null) tsIp = host
+        } else if (isPrivateIpv4(b0, b1) && !isIgnoredAndroidLanIface(ifaceName)) {
+            val lower = ifaceName.lowercase(Locale.ROOT)
+            val ifaceScore = if (lower.startsWith("wlan") || lower.startsWith("eth")) 100 else 20
+            val subnetScore = when {
+                b0 == 192 && b1 == 168 -> 30
+                b0 == 172 && b1 in 16..31 -> 20
+                else -> 10
+            }
+            val score = ifaceScore + subnetScore
+            if (bestLan == null || score > bestLan.first) {
+                bestLan = score to host
+            }
+        }
+    }
+    return NetworkIps(bestLan?.second, tsIp)
+}
+
+private fun isIgnoredAndroidLanIface(name: String): Boolean {
+    val lower = name.trim().lowercase(Locale.ROOT)
+    val prefixes = listOf(
+        "tun", "tap", "wg", "tailscale", "mullvad", "proton",
+        "rmnet", "v4-rmnet", "ccmni", "clat", "pdp", "dummy",
+        "lo", "docker", "br-", "veth",
+    )
+    if (prefixes.any { lower.startsWith(it) }) return true
+    val substrings = listOf("vpn", "wireguard", "mullvad", "proton")
+    return substrings.any { lower.contains(it) }
 }
 
 private fun isPrivateIpv4(b0: Int, b1: Int): Boolean {

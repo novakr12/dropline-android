@@ -75,6 +75,9 @@ class DroplineEngine(
     private val liveByFp = linkedMapOf<String, DiscoveredPeer>()
     private val pendingDeferreds = ConcurrentHashMap<Long, CompletableDeferred<Boolean>>()
 
+    @Volatile
+    private var lastRemoteClipHash: String? = null
+
     private val _config = MutableStateFlow(storage.loadConfig(defaultDeviceName))
     val config: StateFlow<AppConfig> = _config.asStateFlow()
 
@@ -525,7 +528,12 @@ class DroplineEngine(
         sock.use {
             DroplineProtocol.writeEnvelope(
                 it.outputStream,
-                DroplineProtocol.clipboardPush("text", bytes.size.toLong(), sha256Hex(bytes)),
+                DroplineProtocol.clipboardPush(
+                    "text",
+                    bytes.size.toLong(),
+                    sha256Hex(bytes),
+                    copiedAtMs = System.currentTimeMillis(),
+                ),
             )
             it.outputStream.write(bytes)
             it.outputStream.flush()
@@ -745,8 +753,18 @@ class DroplineEngine(
                             DroplineProtocol.writeEnvelope(sock.outputStream, DroplineProtocol.ack(false, "SHA-256 mismatch"))
                             return
                         }
+                        val copiedAtMs = msg.optLong("copied_at_ms", 0L)
+                        if (copiedAtMs > 0L && (System.currentTimeMillis() - copiedAtMs) > 120_000L) {
+                            DroplineProtocol.writeEnvelope(sock.outputStream, DroplineProtocol.ack(true))
+                            return
+                        }
+                        if (lastRemoteClipHash.equals(gotSha, ignoreCase = true)) {
+                            DroplineProtocol.writeEnvelope(sock.outputStream, DroplineProtocol.ack(true))
+                            return
+                        }
                         val kind = msg.optString("kind")
                         if (kind == "text") {
+                            lastRemoteClipHash = gotSha
                             val text = String(data, StandardCharsets.UTF_8)
                             callbacks.onClipboardText(trusted.name, text)
                             val preview = text.lineSequence().firstOrNull()?.trim()?.take(64).orEmpty()

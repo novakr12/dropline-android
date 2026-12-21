@@ -3,4 +3,5 @@
     <string name="app_name">Dropline</string>
     <string name="notif_channel_bg">Background receiver</string>
     <string name="notif_channel_events">Transfers and messages</string>
+    <string name="tile_send_clipboard">Send Clipboard</string>
 </resources>
