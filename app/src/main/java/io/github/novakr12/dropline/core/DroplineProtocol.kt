@@ -1,0 +1,247 @@
+package io.github.novakr12.dropline.core
+
+import org.json.JSONArray
+import org.json.JSONObject
+import java.io.DataInputStream
+import java.io.EOFException
+import java.io.InputStream
+import java.io.OutputStream
+import java.nio.charset.StandardCharsets
+import java.security.MessageDigest
+
+object DroplineProtocol {
+    fun writeEnvelope(out: OutputStream, env: JSONObject) {
+        val payload = env.toString().toByteArray(StandardCharsets.UTF_8)
+        require(payload.isNotEmpty() && payload.size <= DroplineConstants.MAX_ENVELOPE_BYTES) {
+            "Envelope size out of range: ${payload.size}"
+        }
+        val frame = ByteArray(4 + payload.size)
+        val len = payload.size
+        frame[0] = ((len ushr 24) and 0xff).toByte()
+        frame[1] = ((len ushr 16) and 0xff).toByte()
+        frame[2] = ((len ushr 8) and 0xff).toByte()
+        frame[3] = (len and 0xff).toByte()
+        System.arraycopy(payload, 0, frame, 4, len)
+        out.write(frame)
+        out.flush()
+    }
+
+    fun readEnvelope(input: InputStream): JSONObject {
+        val dis = DataInputStream(input)
+        val len = dis.readInt()
+        require(len in 1..DroplineConstants.MAX_ENVELOPE_BYTES) {
+            "Invalid envelope length: $len"
+        }
+        val buf = ByteArray(len)
+        dis.readFully(buf)
+        return JSONObject(String(buf, StandardCharsets.UTF_8))
+    }
+
+    fun hello(
+        deviceId: String,
+        name: String,
+        os: OsKind,
+        port: Int,
+        lanIp: String?,
+        tailscaleIp: String?,
+        magicDns: String?,
+    ): JSONObject = JSONObject().apply {
+        put("type", "hello")
+        put("version", DroplineConstants.PROTOCOL_VERSION)
+        put("device_id", deviceId)
+        put("name", name)
+        put("os", os.wire)
+        put("port", port)
+        put("lan_ip", lanIp ?: JSONObject.NULL)
+        put("tailscale_ip", tailscaleIp ?: JSONObject.NULL)
+        put("magic_dns", magicDns ?: JSONObject.NULL)
+    }
+
+    fun pairRequest(
+        name: String,
+        os: OsKind,
+        port: Int,
+        lanIp: String?,
+        tailscaleIp: String?,
+        magicDns: String?,
+    ): JSONObject = JSONObject().apply {
+        put("type", "pair_request")
+        put("name", name)
+        put("os", os.wire)
+        put("port", port)
+        put("lan_ip", lanIp ?: JSONObject.NULL)
+        put("tailscale_ip", tailscaleIp ?: JSONObject.NULL)
+        put("magic_dns", magicDns ?: JSONObject.NULL)
+    }
+
+    fun pairResponse(
+        accepted: Boolean,
+        name: String,
+        os: OsKind,
+        port: Int,
+        lanIp: String?,
+        tailscaleIp: String?,
+        magicDns: String?,
+        reason: String? = null,
+    ): JSONObject = JSONObject().apply {
+        put("type", "pair_response")
+        put("accepted", accepted)
+        put("name", name)
+        put("os", os.wire)
+        put("port", port)
+        put("lan_ip", lanIp ?: JSONObject.NULL)
+        put("tailscale_ip", tailscaleIp ?: JSONObject.NULL)
+        put("magic_dns", magicDns ?: JSONObject.NULL)
+        put("reason", reason ?: JSONObject.NULL)
+    }
+
+    fun fileOffer(
+        transferId: String,
+        files: List<FileMeta>,
+        totalBytes: Long,
+    ): JSONObject = JSONObject().apply {
+        put("type", "file_offer")
+        put("transfer_id", transferId)
+        put("total_bytes", totalBytes)
+        val arr = JSONArray()
+        for (f in files) {
+            arr.put(
+                JSONObject().apply {
+                    put("rel_path", f.relPath)
+                    put("size", f.size)
+                    put("sha256", f.sha256)
+                }
+            )
+        }
+        put("files", arr)
+    }
+
+    fun fileAccept(transferId: String, accepted: Boolean, reason: String? = null): JSONObject =
+        JSONObject().apply {
+            put("type", "file_accept")
+            put("transfer_id", transferId)
+            put("accepted", accepted)
+            put("reason", reason ?: JSONObject.NULL)
+        }
+
+    fun fileComplete(
+        transferId: String,
+        ok: Boolean,
+        savedPaths: List<String>,
+        reason: String? = null,
+    ): JSONObject = JSONObject().apply {
+        put("type", "file_complete")
+        put("transfer_id", transferId)
+        put("ok", ok)
+        put("saved_paths", JSONArray(savedPaths))
+        put("reason", reason ?: JSONObject.NULL)
+    }
+
+    fun clipboardPush(kind: String, size: Long, sha256: String): JSONObject = JSONObject().apply {
+        put("type", "clipboard_push")
+        put("kind", kind)
+        put("size", size)
+        put("sha256", sha256)
+    }
+
+    fun openUrl(url: String): JSONObject = JSONObject().apply {
+        put("type", "open_url")
+        put("url", url)
+    }
+
+    fun notePush(text: String): JSONObject = JSONObject().apply {
+        put("type", "note_push")
+        put("text", text)
+    }
+
+    fun ack(ok: Boolean, reason: String? = null): JSONObject = JSONObject().apply {
+        put("type", "ack")
+        put("ok", ok)
+        put("reason", reason ?: JSONObject.NULL)
+    }
+
+    fun optNonEmpty(obj: JSONObject, key: String): String? {
+        if (!obj.has(key) || obj.isNull(key)) return null
+        return obj.optString(key).takeIf { it.isNotEmpty() }
+    }
+
+    fun parseFileList(arr: JSONArray): List<FileMeta> {
+        val out = mutableListOf<FileMeta>()
+        for (i in 0 until arr.length()) {
+            val o = arr.getJSONObject(i)
+            out.add(
+                FileMeta(
+                    relPath = o.getString("rel_path"),
+                    size = o.getLong("size"),
+                    sha256 = o.getString("sha256"),
+                )
+            )
+        }
+        return out
+    }
+
+    fun hashStream(input: InputStream): Pair<Long, String> {
+        val digest = MessageDigest.getInstance("SHA-256")
+        val buf = ByteArray(DroplineConstants.CHUNK_SIZE)
+        var total = 0L
+        while (true) {
+            val n = input.read(buf)
+            if (n <= 0) break
+            digest.update(buf, 0, n)
+            total += n
+        }
+        return total to bytesToHex(digest.digest())
+    }
+
+    fun sendStream(
+        out: OutputStream,
+        input: InputStream,
+        expectedSize: Long,
+        onChunk: (Long) -> Unit,
+    ) {
+        val buf = ByteArray(DroplineConstants.CHUNK_SIZE)
+        var sent = 0L
+        while (true) {
+            val n = input.read(buf)
+            if (n <= 0) break
+            out.write(buf, 0, n)
+            sent += n
+            onChunk(n.toLong())
+        }
+        out.flush()
+        if (sent != expectedSize) {
+            throw IllegalStateException("File size changed while sending: expected $expectedSize, sent $sent")
+        }
+    }
+
+    fun recvStream(
+        input: InputStream,
+        meta: FileMeta,
+        dest: OutputStream,
+        onChunk: (Long) -> Unit,
+    ) {
+        val digest = MessageDigest.getInstance("SHA-256")
+        val buf = ByteArray(DroplineConstants.CHUNK_SIZE)
+        var remaining = meta.size
+        while (remaining > 0) {
+            val want = minOf(remaining, buf.size.toLong()).toInt()
+            val n = input.read(buf, 0, want)
+            if (n < 0) throw EOFException("Unexpected EOF while receiving ${meta.relPath}")
+            dest.write(buf, 0, n)
+            digest.update(buf, 0, n)
+            remaining -= n
+            onChunk(n.toLong())
+        }
+        dest.flush()
+        val got = bytesToHex(digest.digest())
+        if (!got.equals(meta.sha256, ignoreCase = true)) {
+            throw IllegalStateException("SHA-256 mismatch for ${meta.relPath}: expected ${meta.sha256}, got $got")
+        }
+    }
+
+    fun readExact(input: InputStream, size: Int): ByteArray {
+        val out = ByteArray(size)
+        DataInputStream(input).readFully(out)
+        return out
+    }
+}

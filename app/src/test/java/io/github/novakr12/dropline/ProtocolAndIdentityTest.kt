@@ -1,0 +1,267 @@
+package io.github.novakr12.dropline
+
+import io.github.novakr12.dropline.core.DeviceIdentity
+import io.github.novakr12.dropline.core.DroplineCallbacks
+import io.github.novakr12.dropline.core.DroplineEngine
+import io.github.novakr12.dropline.core.DroplineProtocol
+import io.github.novakr12.dropline.core.DroplineTls
+import io.github.novakr12.dropline.core.LinkKind
+import io.github.novakr12.dropline.core.OsKind
+import io.github.novakr12.dropline.core.OutgoingFile
+import io.github.novakr12.dropline.core.PairingInfo
+import io.github.novakr12.dropline.core.PeerEndpoint
+import io.github.novakr12.dropline.core.PeerStorage
+import io.github.novakr12.dropline.core.PendingKind
+import io.github.novakr12.dropline.core.ReceivedFileHandle
+import io.github.novakr12.dropline.core.TrustedPeer
+import io.github.novakr12.dropline.core.parseHostPort
+import io.github.novakr12.dropline.core.sanitizeRelPath
+import io.github.novakr12.dropline.core.sha256Hex
+import io.github.novakr12.dropline.core.validateOpenUrl
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeout
+import org.junit.Assert.assertArrayEquals
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Test
+import java.io.ByteArrayInputStream
+import java.io.File
+import java.io.FileOutputStream
+import java.io.OutputStream
+import java.nio.charset.StandardCharsets
+import java.nio.file.Files
+import java.security.MessageDigest
+
+class ProtocolAndIdentityTest {
+
+    @Test
+    fun sasCodeMatchesRustAlgorithmAndIsSymmetric() {
+        val a = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+        val b = "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210"
+        val c1 = DeviceIdentity.sasCode(a, b)
+        val c2 = DeviceIdentity.sasCode(b, a)
+        assertEquals(c1, c2)
+        assertEquals(7, c1.length)
+        assertEquals(' ', c1[3])
+
+        val digest = MessageDigest.getInstance("SHA-256").digest("$a:$b".toByteArray(StandardCharsets.UTF_8))
+        val raw = ((digest[0].toLong() and 0xff) shl 24) or
+            ((digest[1].toLong() and 0xff) shl 16) or
+            ((digest[2].toLong() and 0xff) shl 8) or
+            (digest[3].toLong() and 0xff)
+        val expected = String.format("%03d %03d", (raw % 1_000_000L) / 1000L, raw % 1000L)
+        assertEquals(expected, c1)
+    }
+
+    @Test
+    fun pairingUriRoundTrips() {
+        val info = PairingInfo(
+            name = "Fedora Desktop",
+            fingerprint = "a".repeat(64),
+            port = 42420,
+            lanIp = "192.168.1.42",
+            tailscaleIp = "100.107.170.65",
+            magicDns = "desktop.tail1234.ts.net",
+        )
+        val uri = info.toUri()
+        assertTrue(uri.startsWith("dropline://pair?"))
+        assertEquals(info, PairingInfo.fromUri(uri))
+    }
+
+    @Test
+    fun sanitizeRelPathBlocksTraversal() {
+        assertNull(sanitizeRelPath("../etc/passwd"))
+        assertNull(sanitizeRelPath("a/../../b"))
+        assertNull(sanitizeRelPath("/abs/path.txt"))
+        assertNull(sanitizeRelPath("C:\\Windows\\system32"))
+        assertNull(sanitizeRelPath("foo\u0000bar"))
+        assertNull(sanitizeRelPath(""))
+        assertEquals("docs/report.pdf", sanitizeRelPath("docs/report.pdf"))
+        assertEquals("notes/todo.txt", sanitizeRelPath("notes\\todo.txt"))
+    }
+
+    @Test
+    fun validateOpenUrlEnforcesHttpSchemes() {
+        assertNotNull(validateOpenUrl("https://example.com/a?b=1"))
+        assertNotNull(validateOpenUrl("http://localhost:3000"))
+        assertNull(validateOpenUrl("javascript:alert(1)"))
+        assertNull(validateOpenUrl("file:///etc/passwd"))
+        assertNull(validateOpenUrl("https://example.com\nfoo"))
+    }
+
+    @Test
+    fun parseHostPortHandlesIpv4Ipv6AndInvalid() {
+        assertEquals("192.168.1.5" to 5000, parseHostPort("192.168.1.5:5000"))
+        assertEquals("desktop.local" to 42420, parseHostPort("desktop.local"))
+        assertEquals("::1" to 5555, parseHostPort("[::1]:5555"))
+        assertEquals("fe80::1" to 42420, parseHostPort("[fe80::1]"))
+        assertNull(parseHostPort(""))
+        assertNull(parseHostPort("[::1"))
+        assertNull(parseHostPort("[::1]:99999"))
+    }
+
+    @Test
+    fun peerStorageRoundTripsConfigAndPeers() {
+        val dir = Files.createTempDirectory("dropline-store").toFile()
+        try {
+            val storage = PeerStorage(dir)
+            val cfg = storage.loadConfig("Pixel").copy(
+                deviceName = "My Phone",
+                port = 43430,
+                autoAcceptPaired = false,
+                receiveInBackground = false,
+            )
+            storage.saveConfig(cfg)
+            assertEquals(cfg, storage.loadConfig("Fallback"))
+
+            val peer = TrustedPeer(
+                deviceId = "0123456789abcdef",
+                name = "Fedora",
+                os = OsKind.LINUX,
+                fingerprint = "a".repeat(64),
+                lanIp = "192.168.1.109",
+                tailscaleIp = "100.107.170.65",
+                magicDns = "fedora.ts.net",
+                port = 42420,
+                pairedAtMs = 12345L,
+            )
+            storage.savePeers(listOf(peer))
+            assertEquals(listOf(peer), storage.loadPeers())
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun endToEndMutualTlsPairTransferNoteAndRejectUntrusted() = runBlocking {
+        val dirA = Files.createTempDirectory("dropline-a").toFile()
+        val dirB = Files.createTempDirectory("dropline-b").toFile()
+        val dirC = Files.createTempDirectory("dropline-c").toFile()
+        val dlB = File(dirB, "downloads").apply { mkdirs() }
+
+        val noteReceived = CompletableDeferred<String>()
+        val callbacksB = object : DroplineCallbacks {
+            override fun createReceivedFile(transferId: String, index: Int, relPath: String): ReceivedFileHandle {
+                val part = File(dlB, ".$transferId-$index.part")
+                val target = File(dlB, relPath)
+                return object : ReceivedFileHandle {
+                    override val output: OutputStream = FileOutputStream(part)
+                    override val location: String = target.absolutePath
+                    override fun commit() {
+                        target.parentFile?.mkdirs()
+                        if (!part.renameTo(target)) {
+                            part.copyTo(target, overwrite = true)
+                            part.delete()
+                        }
+                    }
+
+                    override fun abort() {
+                        part.delete()
+                    }
+                }
+            }
+
+            override fun onClipboardText(peerName: String, text: String) {}
+            override fun onOpenUrl(peerName: String, url: String) {}
+            override fun onNote(peerName: String, text: String) {
+                noteReceived.complete(text)
+            }
+
+            override fun onFileReceived(peerName: String, summary: String, location: String?) {}
+            override fun onPaired(peerName: String) {}
+        }
+
+        val noopCallbacks = object : DroplineCallbacks {
+            override fun createReceivedFile(transferId: String, index: Int, relPath: String): ReceivedFileHandle {
+                throw UnsupportedOperationException()
+            }
+
+            override fun onClipboardText(peerName: String, text: String) {}
+            override fun onOpenUrl(peerName: String, url: String) {}
+            override fun onNote(peerName: String, text: String) {}
+            override fun onFileReceived(peerName: String, summary: String, location: String?) {}
+            override fun onPaired(peerName: String) {}
+        }
+
+        val nodeA = DroplineEngine(dirA, "Phone-A", noopCallbacks, bindHost = "127.0.0.1", portOverride = 0)
+        val nodeB = DroplineEngine(dirB, "Desktop-B", callbacksB, bindHost = "127.0.0.1", portOverride = 0)
+        val nodeC = DroplineEngine(dirC, "Stranger-C", noopCallbacks, bindHost = "127.0.0.1", portOverride = 0)
+
+        try {
+            nodeA.start()
+            nodeB.start()
+            nodeC.start()
+
+            val sasBDeferred = CompletableDeferred<String>()
+            val acceptJob = launch {
+                val reqs = nodeB.pending.first { it.isNotEmpty() }
+                val req = reqs.first()
+                assertTrue(req.kind is PendingKind.Pair)
+                sasBDeferred.complete(req.sasCode)
+                nodeB.respondRequest(req.id, true)
+            }
+
+            val (paired, sasA) = nodeA.pairTarget("127.0.0.1:${nodeB.listeningPort}")
+            val sasB = withTimeout(5_000L) { sasBDeferred.await() }
+            acceptJob.join()
+            assertEquals(sasA, sasB)
+            assertEquals(nodeB.identity.fingerprint, paired.fingerprint)
+
+            // Send text file + 160 KiB binary file spanning multiple 64 KiB chunks.
+            val textBytes = "dropline android payload".toByteArray(StandardCharsets.UTF_8)
+            val binBytes = ByteArray(160 * 1024) { i -> (i % 251).toByte() }
+
+            val saved = nodeA.sendFiles(
+                nodeB.identity.fingerprint,
+                listOf(
+                    OutgoingFile("hello.txt") { ByteArrayInputStream(textBytes) },
+                    OutgoingFile("blob.bin") { ByteArrayInputStream(binBytes) },
+                ),
+            )
+            assertEquals(2, saved.size)
+            assertArrayEquals(textBytes, File(saved[0]).readBytes())
+            assertArrayEquals(binBytes, File(saved[1]).readBytes())
+
+            // Send note A -> B.
+            nodeA.sendNote(nodeB.identity.fingerprint, "hello from android")
+            assertEquals("hello from android", withTimeout(5_000L) { noteReceived.await() })
+
+            // Untrusted node C attempts clipboard_push and open_url -> rejected.
+            val ctxC = DroplineTls.createSslContext(nodeC.identity)
+            val epB = listOf(PeerEndpoint("127.0.0.1", nodeB.listeningPort, LinkKind.DIRECT))
+
+            val (sock1, _, _) = DroplineTls.connectToEndpoints(epB, ctxC)
+            sock1.use {
+                val evil = "evil".toByteArray(StandardCharsets.UTF_8)
+                DroplineProtocol.writeEnvelope(
+                    it.outputStream,
+                    DroplineProtocol.clipboardPush("text", evil.size.toLong(), sha256Hex(evil)),
+                )
+                val ack = DroplineProtocol.readEnvelope(it.inputStream)
+                assertEquals("ack", ack.optString("type"))
+                assertFalse(ack.optBoolean("ok", true))
+            }
+
+            val (sock2, _, _) = DroplineTls.connectToEndpoints(epB, ctxC)
+            sock2.use {
+                DroplineProtocol.writeEnvelope(it.outputStream, DroplineProtocol.openUrl("https://example.com"))
+                val ack = DroplineProtocol.readEnvelope(it.inputStream)
+                assertEquals("ack", ack.optString("type"))
+                assertFalse(ack.optBoolean("ok", true))
+            }
+        } finally {
+            nodeA.stop()
+            nodeB.stop()
+            nodeC.stop()
+            dirA.deleteRecursively()
+            dirB.deleteRecursively()
+            dirC.deleteRecursively()
+        }
+    }
+}

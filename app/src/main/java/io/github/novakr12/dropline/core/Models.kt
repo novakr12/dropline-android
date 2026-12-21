@@ -1,0 +1,291 @@
+package io.github.novakr12.dropline.core
+
+import java.net.Inet4Address
+import java.net.NetworkInterface
+import java.security.MessageDigest
+import java.util.Locale
+
+object DroplineConstants {
+    const val DEFAULT_PORT = 42420
+    const val MDNS_SERVICE_TYPE = "_dropline._tcp."
+    const val PROTOCOL_VERSION = 1
+    const val MAX_ENVELOPE_BYTES = 64 * 1024
+    const val CHUNK_SIZE = 256 * 1024
+    const val MAX_CLIPBOARD_BYTES = 16 * 1024 * 1024
+}
+
+enum class OsKind(val wire: String, val label: String) {
+    LINUX("linux", "Linux"),
+    WINDOWS("windows", "Windows"),
+    MACOS("macos", "macOS"),
+    ANDROID("android", "Android"),
+    UNKNOWN("unknown", "Device");
+
+    companion object {
+        fun parse(raw: String?): OsKind = when (raw?.trim()?.lowercase(Locale.ROOT)) {
+            "linux" -> LINUX
+            "windows" -> WINDOWS
+            "macos", "darwin" -> MACOS
+            "android" -> ANDROID
+            else -> UNKNOWN
+        }
+    }
+}
+
+enum class LinkKind(val wire: String, val label: String, val priority: Int) {
+    LAN("lan", "LAN", 0),
+    DIRECT("direct", "Direct", 1),
+    TAILSCALE("tailscale", "Tailscale", 2);
+
+    companion object {
+        fun parse(raw: String?): LinkKind = when (raw?.trim()?.lowercase(Locale.ROOT)) {
+            "lan" -> LAN
+            "tailscale" -> TAILSCALE
+            else -> DIRECT
+        }
+    }
+}
+
+data class PeerEndpoint(
+    val host: String,
+    val port: Int,
+    val kind: LinkKind,
+)
+
+data class TrustedPeer(
+    val deviceId: String,
+    val name: String,
+    val os: OsKind,
+    val fingerprint: String,
+    val lanIp: String?,
+    val tailscaleIp: String?,
+    val magicDns: String?,
+    val port: Int,
+    val pairedAtMs: Long,
+) {
+    fun endpoints(): List<PeerEndpoint> {
+        val out = mutableListOf<PeerEndpoint>()
+        if (!lanIp.isNullOrBlank()) {
+            out.add(PeerEndpoint(lanIp, port, LinkKind.LAN))
+        }
+        if (!tailscaleIp.isNullOrBlank()) {
+            out.add(PeerEndpoint(tailscaleIp, port, LinkKind.TAILSCALE))
+        }
+        if (!magicDns.isNullOrBlank() && out.none { it.host == magicDns }) {
+            out.add(PeerEndpoint(magicDns, port, LinkKind.TAILSCALE))
+        }
+        return out
+    }
+}
+
+data class DiscoveredPeer(
+    val deviceId: String,
+    val name: String,
+    val os: OsKind,
+    val fingerprint: String,
+    val endpoints: List<PeerEndpoint>,
+    val paired: Boolean,
+    val online: Boolean,
+    val lastSeenMs: Long,
+) {
+    fun primaryLink(): LinkKind? = endpoints.minByOrNull { it.kind.priority }?.kind
+
+    fun primaryHost(): String? = endpoints.minByOrNull { it.kind.priority }?.let { "${it.host}:${it.port}" }
+}
+
+data class FileMeta(
+    val relPath: String,
+    val size: Long,
+    val sha256: String,
+)
+
+enum class TransferDirection {
+    SEND,
+    RECEIVE,
+}
+
+data class TransferProgress(
+    val transferId: String,
+    val peerName: String,
+    val direction: TransferDirection,
+    val currentFile: String,
+    val filesDone: Int,
+    val filesTotal: Int,
+    val bytesDone: Long,
+    val bytesTotal: Long,
+    val finished: Boolean,
+    val error: String? = null,
+)
+
+enum class ActivityKind(val label: String) {
+    FILE_SENT("Sent"),
+    FILE_RECEIVED("Received"),
+    CLIPBOARD_SENT("Clip Out"),
+    CLIPBOARD_RECEIVED("Clip In"),
+    URL_SENT("Link Out"),
+    URL_RECEIVED("Link In"),
+    NOTE_SENT("Note Out"),
+    NOTE_RECEIVED("Note In"),
+    PAIRED("Paired"),
+}
+
+data class ActivityItem(
+    val id: Long,
+    val timestampMs: Long,
+    val peerName: String,
+    val kind: ActivityKind,
+    val summary: String,
+    val detail: String,
+    val location: String? = null,
+)
+
+sealed class PendingKind {
+    data object Pair : PendingKind()
+    data class FileOffer(
+        val transferId: String,
+        val files: List<FileMeta>,
+        val totalBytes: Long,
+    ) : PendingKind()
+}
+
+data class PendingRequest(
+    val id: Long,
+    val peerName: String,
+    val peerOs: OsKind,
+    val peerFp: String,
+    val sasCode: String,
+    val kind: PendingKind,
+)
+
+data class AppConfig(
+    val deviceName: String = "Android",
+    val port: Int = DroplineConstants.DEFAULT_PORT,
+    val autoAcceptPaired: Boolean = true,
+    val receiveInBackground: Boolean = true,
+)
+
+data class NetworkIps(
+    val lanIp: String?,
+    val tailscaleIp: String?,
+)
+
+fun sha256Hex(bytes: ByteArray): String {
+    val digest = MessageDigest.getInstance("SHA-256").digest(bytes)
+    return bytesToHex(digest)
+}
+
+fun bytesToHex(bytes: ByteArray): String {
+    val lut = "0123456789abcdef"
+    val out = StringBuilder(bytes.size * 2)
+    for (b in bytes) {
+        val v = b.toInt() and 0xff
+        out.append(lut[v ushr 4])
+        out.append(lut[v and 0x0f])
+    }
+    return out.toString()
+}
+
+fun shortFingerprint(fp: String): String {
+    val clean = fp.filter { it in '0'..'9' || it in 'a'..'f' || it in 'A'..'F' }
+        .take(8)
+        .uppercase(Locale.ROOT)
+    return when {
+        clean.length == 8 -> "${clean.substring(0, 4)}-${clean.substring(4, 8)}"
+        clean.isEmpty() -> "UNKNOWN"
+        else -> clean
+    }
+}
+
+fun formatBytes(bytes: Long): String {
+    val units = arrayOf("B", "KB", "MB", "GB", "TB")
+    var value = bytes.toDouble().coerceAtLeast(0.0)
+    var idx = 0
+    while (value >= 1024.0 && idx < units.lastIndex) {
+        value /= 1024.0
+        idx++
+    }
+    return when {
+        idx == 0 -> "$bytes B"
+        value >= 100.0 -> String.format(Locale.US, "%.0f %s", value, units[idx])
+        else -> String.format(Locale.US, "%.1f %s", value, units[idx])
+    }
+}
+
+fun sanitizeRelPath(raw: String): String? {
+    if (raw.isEmpty() || raw.contains('\u0000')) return null
+    val normalized = raw.replace('\\', '/')
+    if (normalized.startsWith('/')) return null
+    val parts = mutableListOf<String>()
+    for (seg in normalized.split('/')) {
+        if (seg.isEmpty() || seg == ".") continue
+        if (seg == ".." || seg.contains(':')) return null
+        parts.add(seg)
+    }
+    return if (parts.isEmpty()) null else parts.joinToString("/")
+}
+
+fun validateOpenUrl(raw: String): String? {
+    val trimmed = raw.trim()
+    if (trimmed.isEmpty() || trimmed.length > 4096) return null
+    if (trimmed.any { it.isISOControl() || it.isWhitespace() }) return null
+    val lower = trimmed.lowercase(Locale.ROOT)
+    if (!lower.startsWith("http://") && !lower.startsWith("https://")) return null
+    return trimmed
+}
+
+fun parseHostPort(raw: String, defaultPort: Int = DroplineConstants.DEFAULT_PORT): Pair<String, Int>? {
+    val trimmed = raw.trim()
+    if (trimmed.isEmpty()) return null
+    if (trimmed.startsWith('[')) {
+        val close = trimmed.indexOf(']')
+        if (close <= 1) return null
+        val host = trimmed.substring(1, close)
+        val after = trimmed.substring(close + 1)
+        val port = if (after.startsWith(':')) {
+            after.substring(1).toIntOrNull()?.takeIf { it in 1..65535 } ?: return null
+        } else {
+            defaultPort
+        }
+        return host to port
+    }
+    val colon = trimmed.lastIndexOf(':')
+    if (colon > 0 && trimmed.indexOf(':') == colon) {
+        val port = trimmed.substring(colon + 1).toIntOrNull()
+        if (port != null && port in 1..65535) {
+            return trimmed.substring(0, colon) to port
+        }
+    }
+    return trimmed to defaultPort
+}
+
+fun detectNetworkIps(): NetworkIps {
+    var lanIp: String? = null
+    var tsIp: String? = null
+    try {
+        val interfaces = NetworkInterface.getNetworkInterfaces() ?: return NetworkIps(null, null)
+        while (interfaces.hasMoreElements()) {
+            val iface = interfaces.nextElement()
+            if (!iface.isUp || iface.isLoopback) continue
+            val addrs = iface.inetAddresses
+            while (addrs.hasMoreElements()) {
+                val addr = addrs.nextElement()
+                if (addr !is Inet4Address || addr.isLoopbackAddress) continue
+                val bytes = addr.address
+                val b0 = bytes[0].toInt() and 0xff
+                val b1 = bytes[1].toInt() and 0xff
+                val host = addr.hostAddress ?: continue
+                if (b0 == 100 && b1 in 64..127) {
+                    if (tsIp == null) tsIp = host
+                } else if (isPrivateIpv4(b0, b1)) {
+                    if (lanIp == null) lanIp = host
+                }
+            }
+        }
+    } catch (_: Exception) {
+    }
+    return NetworkIps(lanIp, tsIp)
+}
+
+private fun isPrivateIpv4(b0: Int, b1: Int): Boolean {
+    return b0 == 10 || (b0 == 172 && b1 in 16..31) || (b0 == 192 && b1 == 168)
+}

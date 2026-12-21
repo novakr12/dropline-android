@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">Dropline</string>
+    <string name="notif_channel_bg">Background receiver</string>
+    <string name="notif_channel_events">Transfers and messages</string>
+</resources>

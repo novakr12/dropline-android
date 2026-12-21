@@ -1,0 +1,540 @@
+package io.github.novakr12.dropline
+
+import android.Manifest
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.content.Context
+import android.content.Intent
+import android.content.pm.PackageManager
+import android.graphics.Bitmap
+import android.net.Uri
+import android.os.Build
+import android.os.Bundle
+import android.view.View
+import android.widget.CheckBox
+import android.widget.EditText
+import android.widget.ImageView
+import android.widget.ProgressBar
+import android.widget.TextView
+import androidx.activity.enableEdgeToEdge
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.appcompat.app.AppCompatActivity
+import androidx.core.content.ContextCompat
+import androidx.core.view.ViewCompat
+import androidx.core.view.WindowInsetsCompat
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.lifecycleScope
+import androidx.lifecycle.repeatOnLifecycle
+import androidx.recyclerview.widget.LinearLayoutManager
+import androidx.recyclerview.widget.RecyclerView
+import io.github.novakr12.dropline.core.DiscoveredPeer
+import io.github.novakr12.dropline.core.DroplineConstants
+import io.github.novakr12.dropline.core.OutgoingFile
+import io.github.novakr12.dropline.core.PendingKind
+import io.github.novakr12.dropline.core.TransferDirection
+import io.github.novakr12.dropline.core.detectNetworkIps
+import io.github.novakr12.dropline.core.formatBytes
+import io.github.novakr12.dropline.core.shortFingerprint
+import io.github.novakr12.dropline.core.validateOpenUrl
+import io.github.novakr12.dropline.ui.ActivityAdapter
+import io.github.novakr12.dropline.ui.PeerAdapter
+import io.github.novakr12.dropline.ui.generateQrBitmap
+import io.github.novakr12.dropline.ui.resolveDisplayName
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+
+class MainActivity : AppCompatActivity() {
+    private val app get() = application as DroplineApp
+    private val engine get() = app.engine
+
+    private var selectedFp: String? = null
+    private var currentPeers: List<DiscoveredPeer> = emptyList()
+    private var currentTab = 0
+    private var lastQrUri: String? = null
+    private var lastQrBitmap: Bitmap? = null
+
+    private lateinit var peerAdapter: PeerAdapter
+    private lateinit var activityAdapter: ActivityAdapter
+
+    private lateinit var headerSubtitle: TextView
+    private lateinit var networkBadge: TextView
+    private lateinit var pendingBanner: View
+    private lateinit var pendingTitle: TextView
+    private lateinit var pendingDetail: TextView
+    private lateinit var btnAccept: View
+    private lateinit var btnDecline: View
+    private lateinit var emptyPeers: View
+    private lateinit var emptyActivity: View
+    private lateinit var sendTargetLabel: TextView
+    private lateinit var transferCard: View
+    private lateinit var transferTitle: TextView
+    private lateinit var transferBytes: TextView
+    private lateinit var transferBar: ProgressBar
+    private lateinit var btnDismissTransfer: View
+    private lateinit var localFpText: TextView
+    private lateinit var localIpsText: TextView
+    private lateinit var localQrImage: ImageView
+    private lateinit var toastBar: TextView
+    private lateinit var tabDevices: View
+    private lateinit var tabActivity: View
+    private lateinit var tabPair: View
+    private lateinit var navTabs: List<TextView>
+
+    private val pickFilesLauncher = registerForActivityResult(
+        ActivityResultContracts.OpenMultipleDocuments()
+    ) { uris ->
+        if (uris.isNotEmpty()) sendUris(uris)
+    }
+
+    private val scanQrLauncher = registerForActivityResult(
+        ActivityResultContracts.StartActivityForResult()
+    ) { res ->
+        val raw = res.data?.getStringExtra(QrScannerActivity.EXTRA_QR_RESULT)
+        if (!raw.isNullOrBlank()) {
+            pairWith(raw)
+        }
+    }
+
+    private val notifPermLauncher = registerForActivityResult(
+        ActivityResultContracts.RequestPermission()
+    ) { }
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        enableEdgeToEdge()
+        setContentView(R.layout.activity_main)
+
+        selectedFp = savedInstanceState?.getString(STATE_SELECTED_FP)
+        currentTab = savedInstanceState?.getInt(STATE_CURRENT_TAB, 0) ?: 0
+
+        val root = findViewById<View>(R.id.rootContainer)
+        val baseLeft = root.paddingLeft
+        val baseTop = root.paddingTop
+        val baseRight = root.paddingRight
+        val baseBottom = root.paddingBottom
+        ViewCompat.setOnApplyWindowInsetsListener(root) { v, windowInsets ->
+            val insets = windowInsets.getInsets(
+                WindowInsetsCompat.Type.systemBars()
+                    or WindowInsetsCompat.Type.displayCutout()
+                    or WindowInsetsCompat.Type.ime()
+            )
+            v.setPadding(
+                baseLeft + insets.left,
+                baseTop + insets.top,
+                baseRight + insets.right,
+                baseBottom + insets.bottom,
+            )
+            windowInsets
+        }
+
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+            ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS)
+            != PackageManager.PERMISSION_GRANTED
+        ) {
+            notifPermLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+        }
+
+        headerSubtitle = findViewById(R.id.headerSubtitle)
+        networkBadge = findViewById(R.id.networkBadge)
+        pendingBanner = findViewById(R.id.pendingBanner)
+        pendingTitle = findViewById(R.id.pendingTitle)
+        pendingDetail = findViewById(R.id.pendingDetail)
+        btnAccept = findViewById(R.id.btnAccept)
+        btnDecline = findViewById(R.id.btnDecline)
+        emptyPeers = findViewById(R.id.emptyPeers)
+        emptyActivity = findViewById(R.id.emptyActivity)
+        sendTargetLabel = findViewById(R.id.sendTargetLabel)
+        transferCard = findViewById(R.id.transferCard)
+        transferTitle = findViewById(R.id.transferTitle)
+        transferBytes = findViewById(R.id.transferBytes)
+        transferBar = findViewById(R.id.transferBar)
+        btnDismissTransfer = findViewById(R.id.btnDismissTransfer)
+        localFpText = findViewById(R.id.localFpText)
+        localIpsText = findViewById(R.id.localIpsText)
+        localQrImage = findViewById(R.id.localQrImage)
+        toastBar = findViewById(R.id.toastBar)
+        tabDevices = findViewById(R.id.tabDevices)
+        tabActivity = findViewById(R.id.tabActivity)
+        tabPair = findViewById(R.id.tabPair)
+        navTabs = listOf(
+            findViewById(R.id.navDevices),
+            findViewById(R.id.navActivity),
+            findViewById(R.id.navPair),
+        )
+
+        val peersRecycler = findViewById<RecyclerView>(R.id.peersRecycler)
+        val activityRecycler = findViewById<RecyclerView>(R.id.activityRecycler)
+
+        peerAdapter = PeerAdapter(
+            onSelect = { peer ->
+                selectedFp = peer.fingerprint
+                updateSelectedUi()
+                peerAdapter.submit(currentPeers, selectedFp)
+            },
+            onClip = { peer -> sendCurrentClipboard(peer.fingerprint) },
+            onPair = { peer ->
+                val target = peer.primaryHost()
+                if (target != null) pairWith(target) else showToast("No address for ${peer.name}", true)
+            },
+            onUnpair = { peer -> engine.unpair(peer.fingerprint) },
+        )
+        peersRecycler.layoutManager = LinearLayoutManager(this)
+        peersRecycler.adapter = peerAdapter
+
+        activityAdapter = ActivityAdapter(onCopy = { copyText(it, "Copied") })
+        activityRecycler.layoutManager = LinearLayoutManager(this)
+        activityRecycler.adapter = activityAdapter
+
+        findViewById<View>(R.id.btnRefresh).setOnClickListener {
+            refreshNetwork()
+            showToast("Scanning…", false)
+        }
+        findViewById<View>(R.id.btnSendFiles).setOnClickListener {
+            if (selectedFp == null) {
+                showToast("Select a device first", true)
+            } else {
+                pickFilesLauncher.launch(arrayOf("*/*"))
+            }
+        }
+        btnDismissTransfer.setOnClickListener {
+            engine.clearTransfer()
+        }
+        findViewById<View>(R.id.btnSendNote).setOnClickListener {
+            val input = findViewById<EditText>(R.id.quickInput)
+            val txt = input.text.toString().trim()
+            val fp = selectedFp
+            if (fp == null) {
+                showToast("Select a device first", true)
+                return@setOnClickListener
+            }
+            if (txt.isEmpty()) return@setOnClickListener
+            input.setText("")
+            lifecycleScope.launch {
+                runCatching { engine.sendNote(fp, txt) }
+                    .onSuccess { showToast("Note sent via ${it.label}", false) }
+                    .onFailure { showToast(it.message ?: "Failed", true) }
+            }
+        }
+        findViewById<View>(R.id.btnSendUrl).setOnClickListener {
+            val input = findViewById<EditText>(R.id.quickInput)
+            val raw = input.text.toString().trim()
+            val fp = selectedFp
+            if (fp == null) {
+                showToast("Select a device first", true)
+                return@setOnClickListener
+            }
+            if (raw.isEmpty()) return@setOnClickListener
+            val candidate = if (!raw.contains("://") && raw.none { it.isWhitespace() } && raw.contains('.')) {
+                "https://$raw"
+            } else {
+                raw
+            }
+            val validUrl = validateOpenUrl(candidate)
+            if (validUrl == null) {
+                showToast("Enter a valid http:// or https:// URL", true)
+                return@setOnClickListener
+            }
+            input.setText("")
+            lifecycleScope.launch {
+                runCatching { engine.sendUrl(fp, validUrl) }
+                    .onSuccess { showToast("Link opened via ${it.label}", false) }
+                    .onFailure { showToast(it.message ?: "Failed", true) }
+            }
+        }
+
+        findViewById<View>(R.id.btnScanQr).setOnClickListener {
+            scanQrLauncher.launch(Intent(this, QrScannerActivity::class.java))
+        }
+        findViewById<View>(R.id.btnManualPair).setOnClickListener {
+            val input = findViewById<EditText>(R.id.manualPairInput)
+            val target = input.text.toString().trim()
+            if (target.isEmpty()) return@setOnClickListener
+            input.setText("")
+            pairWith(target)
+        }
+        findViewById<View>(R.id.btnCopyUri).setOnClickListener {
+            copyText(engine.pairingUri(), "Pairing URI copied")
+        }
+
+        val nameInput = findViewById<EditText>(R.id.settingName)
+        val portInput = findViewById<EditText>(R.id.settingPort)
+        val autoAcceptCheck = findViewById<CheckBox>(R.id.checkAutoAccept)
+        val bgCheck = findViewById<CheckBox>(R.id.checkBackground)
+
+        val initialCfg = engine.config.value
+        nameInput.setText(initialCfg.deviceName)
+        portInput.setText(initialCfg.port.toString())
+        autoAcceptCheck.isChecked = initialCfg.autoAcceptPaired
+        bgCheck.isChecked = initialCfg.receiveInBackground
+
+        findViewById<View>(R.id.btnSaveSettings).setOnClickListener {
+            val updated = engine.config.value.copy(
+                deviceName = nameInput.text.toString().trim().ifBlank { "Android" },
+                port = portInput.text.toString().toIntOrNull()?.takeIf { it in 1..65535 }
+                    ?: DroplineConstants.DEFAULT_PORT,
+                autoAcceptPaired = autoAcceptCheck.isChecked,
+                receiveInBackground = bgCheck.isChecked,
+            )
+            val nameChanged = engine.updateConfig(updated)
+            if (nameChanged) app.nsd.restart()
+            if (updated.receiveInBackground) app.startReceiverService() else app.stopReceiverService()
+            updateLocalPairCard()
+            headerSubtitle.text = updated.deviceName
+        }
+
+        navTabs[0].setOnClickListener { selectTab(0) }
+        navTabs[1].setOnClickListener { selectTab(1) }
+        navTabs[2].setOnClickListener { selectTab(2) }
+
+        observeEngine()
+        updateNetworkUi()
+        updateLocalPairCard()
+        selectTab(currentTab)
+        handleIncomingDeepLink(intent)
+        refreshNetwork()
+    }
+
+    override fun onStart() {
+        super.onStart()
+        if (engine.config.value.receiveInBackground) {
+            app.startReceiverService()
+        }
+    }
+
+    override fun onSaveInstanceState(outState: Bundle) {
+        super.onSaveInstanceState(outState)
+        outState.putInt(STATE_CURRENT_TAB, currentTab)
+        selectedFp?.let { outState.putString(STATE_SELECTED_FP, it) }
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        handleIncomingDeepLink(intent)
+    }
+
+    private fun handleIncomingDeepLink(intent: Intent?) {
+        val data = intent?.data?.toString() ?: return
+        if (data.startsWith("dropline://pair?")) {
+            pairWith(data)
+        }
+    }
+
+    private fun observeEngine() {
+        lifecycleScope.launch {
+            repeatOnLifecycle(Lifecycle.State.STARTED) {
+                launch {
+                    engine.peers.collect { list ->
+                        currentPeers = list
+                        if (selectedFp == null || list.none { it.fingerprint.equals(selectedFp, true) }) {
+                            selectedFp = list.firstOrNull { it.paired && it.online }?.fingerprint
+                                ?: list.firstOrNull()?.fingerprint
+                        }
+                        emptyPeers.visibility = if (list.isEmpty()) View.VISIBLE else View.GONE
+                        peerAdapter.submit(list, selectedFp)
+                        updateSelectedUi()
+                    }
+                }
+                launch {
+                    engine.activity.collect { list ->
+                        emptyActivity.visibility = if (list.isEmpty()) View.VISIBLE else View.GONE
+                        activityAdapter.submit(list)
+                    }
+                }
+                launch {
+                    engine.pending.collect { list ->
+                        val req = list.firstOrNull()
+                        if (req == null) {
+                            pendingBanner.visibility = View.GONE
+                        } else {
+                            pendingBanner.visibility = View.VISIBLE
+                            pendingTitle.text = req.peerName
+                            pendingDetail.text = when (val k = req.kind) {
+                                PendingKind.Pair -> "Pair request · SAS ${req.sasCode}"
+                                is PendingKind.FileOffer -> {
+                                    val label = if (k.files.size == 1) k.files[0].relPath else "${k.files.size} files"
+                                    "$label (${formatBytes(k.totalBytes)})"
+                                }
+                            }
+                            btnAccept.setOnClickListener { engine.respondRequest(req.id, true) }
+                            btnDecline.setOnClickListener { engine.respondRequest(req.id, false) }
+                        }
+                    }
+                }
+                launch {
+                    engine.transfer.collect { prog ->
+                        if (prog == null) {
+                            transferCard.visibility = View.GONE
+                        } else {
+                            transferCard.visibility = View.VISIBLE
+                            val dir = if (prog.direction == TransferDirection.SEND) "Sending" else "Receiving"
+                            transferTitle.text = when {
+                                prog.error != null -> "Failed: ${prog.error}"
+                                prog.finished -> "$dir complete · ${prog.peerName}"
+                                prog.currentFile == "Preparing…" -> "Preparing…"
+                                else -> "$dir ${prog.currentFile}"
+                            }
+                            transferBytes.text = "${formatBytes(prog.bytesDone)} / ${formatBytes(prog.bytesTotal)}"
+                            val ratio = if (prog.bytesTotal == 0L) {
+                                if (prog.finished) 1000 else 0
+                            } else {
+                                ((prog.bytesDone.toDouble() / prog.bytesTotal) * 1000.0).toInt().coerceIn(0, 1000)
+                            }
+                            transferBar.progress = ratio
+                            btnDismissTransfer.visibility = if (prog.finished) View.VISIBLE else View.GONE
+                        }
+                    }
+                }
+                launch {
+                    engine.notices.collect { msg -> showToast(msg, false) }
+                }
+            }
+        }
+    }
+
+    private fun refreshNetwork() {
+        updateNetworkUi()
+        updateLocalPairCard()
+        lifecycleScope.launch { engine.probeTrustedPeers() }
+    }
+
+    private fun updateNetworkUi() {
+        headerSubtitle.text = engine.config.value.deviceName
+        lifecycleScope.launch {
+            val ips = withContext(Dispatchers.IO) { detectNetworkIps() }
+            if (!ips.tailscaleIp.isNullOrBlank()) {
+                networkBadge.text = "Tailscale"
+                networkBadge.setBackgroundResource(R.drawable.bg_chip_success)
+                networkBadge.setTextColor(ContextCompat.getColor(this@MainActivity, R.color.dl_success))
+            } else {
+                networkBadge.text = "LAN"
+                networkBadge.setBackgroundResource(R.drawable.bg_chip)
+                networkBadge.setTextColor(ContextCompat.getColor(this@MainActivity, R.color.dl_muted))
+            }
+        }
+    }
+
+    private fun updateLocalPairCard() {
+        localFpText.text = shortFingerprint(engine.identity.fingerprint)
+        lifecycleScope.launch {
+            val (ips, uri) = withContext(Dispatchers.IO) {
+                detectNetworkIps() to engine.pairingUri()
+            }
+            val lines = buildList {
+                ips.lanIp?.let { add("LAN: $it:${engine.listeningPort}") }
+                ips.tailscaleIp?.let { add("TS: $it:${engine.listeningPort}") }
+            }
+            localIpsText.text = lines.joinToString("\n").ifBlank { "No network IP" }
+            if (uri == lastQrUri && lastQrBitmap != null) {
+                localQrImage.setImageBitmap(lastQrBitmap)
+                return@launch
+            }
+            val bmp = withContext(Dispatchers.Default) {
+                runCatching { generateQrBitmap(uri, 320) }.getOrNull()
+            }
+            if (bmp != null) {
+                lastQrUri = uri
+                lastQrBitmap = bmp
+                localQrImage.setImageBitmap(bmp)
+            }
+        }
+    }
+
+    private fun updateSelectedUi() {
+        val peer = currentPeers.firstOrNull { it.fingerprint.equals(selectedFp, true) }
+        sendTargetLabel.text = peer?.let { "Send to ${it.name}" } ?: "Select a device"
+    }
+
+    private fun selectTab(idx: Int) {
+        currentTab = idx
+        tabDevices.visibility = if (idx == 0) View.VISIBLE else View.GONE
+        tabActivity.visibility = if (idx == 1) View.VISIBLE else View.GONE
+        tabPair.visibility = if (idx == 2) View.VISIBLE else View.GONE
+
+        for ((i, tv) in navTabs.withIndex()) {
+            if (i == idx) {
+                tv.setBackgroundResource(R.drawable.bg_tab_pill)
+                tv.setTextColor(ContextCompat.getColor(this, R.color.dl_on_accent))
+                tv.setTypeface(null, android.graphics.Typeface.BOLD)
+            } else {
+                tv.background = null
+                tv.setTextColor(ContextCompat.getColor(this, R.color.dl_muted))
+                tv.setTypeface(null, android.graphics.Typeface.NORMAL)
+            }
+        }
+        if (idx == 2) updateLocalPairCard()
+    }
+
+    private fun pairWith(target: String) {
+        lifecycleScope.launch {
+            runCatching { engine.pairTarget(target) }
+                .onSuccess { (peer, sas) ->
+                    selectedFp = peer.fingerprint
+                    showToast("Paired with ${peer.name} (SAS $sas)", false)
+                    selectTab(0)
+                }
+                .onFailure { showToast(it.message ?: "Pair failed", true) }
+        }
+    }
+
+    private fun sendCurrentClipboard(fp: String) {
+        val cm = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+        val txt = cm.primaryClip?.getItemAt(0)?.coerceToText(this)?.toString().orEmpty()
+        if (txt.isEmpty()) {
+            showToast("Clipboard is empty", true)
+            return
+        }
+        lifecycleScope.launch {
+            runCatching { engine.sendClipboardText(fp, txt) }
+                .onSuccess { showToast("Clipboard sent via ${it.label}", false) }
+                .onFailure { showToast(it.message ?: "Failed", true) }
+        }
+    }
+
+    private fun sendUris(uris: List<Uri>) {
+        val fp = selectedFp ?: return
+        val outgoing = uris.map { uri ->
+            OutgoingFile(
+                name = resolveDisplayName(contentResolver, uri),
+                openInput = {
+                    contentResolver.openInputStream(uri)
+                        ?: throw IllegalStateException("Cannot read selected file")
+                },
+            )
+        }
+        lifecycleScope.launch {
+            runCatching { engine.sendFiles(fp, outgoing) }
+                .onSuccess { showToast("Sent ${it.size} file(s)", false) }
+                .onFailure { showToast(it.message ?: "Send failed", true) }
+        }
+    }
+
+    private fun copyText(value: String, msg: String) {
+        val cm = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+        cm.setPrimaryClip(ClipData.newPlainText("Dropline", value))
+        showToast(msg, false)
+    }
+
+    private fun showToast(msg: String, isError: Boolean) {
+        toastBar.text = msg
+        toastBar.visibility = View.VISIBLE
+        if (isError) {
+            toastBar.setBackgroundResource(R.drawable.bg_chip_danger)
+            toastBar.setTextColor(ContextCompat.getColor(this, R.color.dl_danger))
+        } else {
+            toastBar.setBackgroundResource(R.drawable.bg_chip_success)
+            toastBar.setTextColor(ContextCompat.getColor(this, R.color.dl_success))
+        }
+        toastBar.removeCallbacks(hideToast)
+        toastBar.postDelayed(hideToast, 3200L)
+    }
+
+    private val hideToast = Runnable {
+        toastBar.visibility = View.GONE
+    }
+
+    companion object {
+        private const val STATE_CURRENT_TAB = "current_tab"
+        private const val STATE_SELECTED_FP = "selected_fp"
+    }
+}

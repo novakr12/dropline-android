@@ -1,0 +1,83 @@
+package io.github.novakr12.dropline.core
+
+import java.net.InetSocketAddress
+import java.security.SecureRandom
+import java.security.cert.X509Certificate
+import javax.net.ssl.KeyManagerFactory
+import javax.net.ssl.SNIHostName
+import javax.net.ssl.SSLContext
+import javax.net.ssl.SSLServerSocket
+import javax.net.ssl.SSLSocket
+import javax.net.ssl.TrustManager
+import javax.net.ssl.X509TrustManager
+
+object DroplineTls {
+    private val acceptSelfSigned = object : X509TrustManager {
+        override fun checkClientTrusted(chain: Array<X509Certificate>, authType: String) {
+            if (chain.isEmpty()) throw IllegalArgumentException("Empty client certificate chain")
+        }
+
+        override fun checkServerTrusted(chain: Array<X509Certificate>, authType: String) {
+            if (chain.isEmpty()) throw IllegalArgumentException("Empty server certificate chain")
+        }
+
+        override fun getAcceptedIssuers(): Array<X509Certificate> = emptyArray()
+    }
+
+    fun createSslContext(identity: DeviceIdentity): SSLContext {
+        val kmf = KeyManagerFactory.getInstance(KeyManagerFactory.getDefaultAlgorithm())
+        kmf.init(identity.keyStore, identity.password)
+        val ctx = SSLContext.getInstance("TLS")
+        ctx.init(kmf.keyManagers, arrayOf<TrustManager>(acceptSelfSigned), SecureRandom())
+        return ctx
+    }
+
+    fun createServerSocket(sslContext: SSLContext, bindHost: String, port: Int): SSLServerSocket {
+        val server = sslContext.serverSocketFactory.createServerSocket() as SSLServerSocket
+        server.reuseAddress = true
+        server.needClientAuth = true
+        server.bind(InetSocketAddress(bindHost, port))
+        return server
+    }
+
+    fun peerFingerprint(socket: SSLSocket): String {
+        val certs = socket.session.peerCertificates
+        val first = certs.firstOrNull() as? X509Certificate
+            ?: throw IllegalStateException("Peer did not present an X.509 certificate")
+        return sha256Hex(first.encoded)
+    }
+
+    fun connectToEndpoints(
+        endpoints: List<PeerEndpoint>,
+        sslContext: SSLContext,
+    ): Triple<SSLSocket, LinkKind, String> {
+        require(endpoints.isNotEmpty()) { "No reachable endpoints for peer" }
+        val sorted = endpoints.sortedBy { it.kind.priority }
+        val hasFallback = sorted.size > 1
+        var lastError: Exception? = null
+
+        for ((idx, ep) in sorted.withIndex()) {
+            val timeoutMs = if (ep.kind == LinkKind.LAN && hasFallback && idx == 0) 400 else 3000
+            val socket = sslContext.socketFactory.createSocket() as SSLSocket
+            try {
+                socket.tcpNoDelay = true
+                val params = socket.sslParameters
+                params.serverNames = listOf(SNIHostName("dropline.local"))
+                socket.sslParameters = params
+                socket.connect(InetSocketAddress(ep.host, ep.port), timeoutMs)
+                socket.soTimeout = 10_000
+                socket.startHandshake()
+                socket.soTimeout = 30_000
+                val fp = peerFingerprint(socket)
+                return Triple(socket, ep.kind, fp)
+            } catch (e: Exception) {
+                lastError = e
+                try {
+                    socket.close()
+                } catch (_: Exception) {
+                }
+            }
+        }
+        throw IllegalStateException(lastError?.message ?: "Connection failed", lastError)
+    }
+}

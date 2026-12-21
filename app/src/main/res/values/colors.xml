@@ -1,0 +1,17 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <color name="dl_surface">#121215</color>
+    <color name="dl_panel">#19191D</color>
+    <color name="dl_input">#1C1C21</color>
+    <color name="dl_border">#1CFFFFFF</color>
+    <color name="dl_badge">#11FFFFFF</color>
+    <color name="dl_text">#F3F4F6</color>
+    <color name="dl_muted">#93939E</color>
+    <color name="dl_accent">#E4E4E7</color>
+    <color name="dl_on_accent">#111116</color>
+    <color name="dl_accent_soft">#2AE4E4E7</color>
+    <color name="dl_success">#34D399</color>
+    <color name="dl_success_soft">#2434D399</color>
+    <color name="dl_danger">#F87171</color>
+    <color name="dl_danger_soft">#24F87171</color>
+</resources>
