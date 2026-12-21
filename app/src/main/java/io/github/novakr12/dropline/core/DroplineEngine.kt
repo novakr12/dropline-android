@@ -84,6 +84,9 @@ class DroplineEngine(
     private val _pending = MutableStateFlow<List<PendingRequest>>(emptyList())
     val pending: StateFlow<List<PendingRequest>> = _pending.asStateFlow()
 
+    private val _pairProgress = MutableStateFlow<PairProgress?>(null)
+    val pairProgress: StateFlow<PairProgress?> = _pairProgress.asStateFlow()
+
     private val _transfer = MutableStateFlow<TransferProgress?>(null)
     val transfer: StateFlow<TransferProgress?> = _transfer.asStateFlow()
 
@@ -350,61 +353,81 @@ class DroplineEngine(
         }
     }
 
-    suspend fun pairTarget(target: String): Pair<TrustedPeer, String> = withContext(Dispatchers.IO) {
-        val trimmed = target.trim()
-        val (endpoints, expectedFp) = if (trimmed.startsWith("dropline://pair?")) {
-            val info = PairingInfo.fromUri(trimmed)
-            info.endpoints() to info.fingerprint
-        } else {
-            val (host, port) = parseHostPort(trimmed)
-                ?: throw IllegalArgumentException("Invalid host:port")
-            listOf(PeerEndpoint(host, port, LinkKind.DIRECT)) to null
-        }
+    suspend fun pairTarget(target: String, displayName: String? = null): Pair<TrustedPeer, String> =
+        withContext(Dispatchers.IO) {
+            try {
+                val trimmed = target.trim()
+                val (endpoints, expectedFp, uriName) = if (trimmed.startsWith("dropline://pair?")) {
+                    val info = PairingInfo.fromUri(trimmed)
+                    Triple(info.endpoints(), info.fingerprint, info.name.takeIf { it.isNotBlank() })
+                } else {
+                    val (host, port) = parseHostPort(trimmed)
+                        ?: throw IllegalArgumentException("Invalid host:port")
+                    Triple(listOf(PeerEndpoint(host, port, LinkKind.DIRECT)), null, null)
+                }
 
-        val (sock, link, peerFp) = DroplineTls.connectToEndpoints(endpoints, sslContext)
-        sock.use {
-            if (expectedFp != null && !peerFp.equals(expectedFp, ignoreCase = true)) {
-                throw IllegalStateException("Peer certificate fingerprint does not match pairing URI")
-            }
-            val ips = advertisedIps()
-            val req = DroplineProtocol.pairRequest(
-                name = _config.value.deviceName,
-                os = OsKind.ANDROID,
-                port = listeningPort,
-                lanIp = ips.lanIp,
-                tailscaleIp = ips.tailscaleIp,
-                magicDns = null,
-            )
-            DroplineProtocol.writeEnvelope(it.outputStream, req)
-            val resp = DroplineProtocol.readEnvelope(it.inputStream)
-            if (resp.optString("type") != "pair_response") {
-                throw IllegalStateException("Unexpected response to pair request")
-            }
-            if (!resp.optBoolean("accepted", false)) {
-                throw IllegalStateException(DroplineProtocol.optNonEmpty(resp, "reason") ?: "Pairing declined")
-            }
+                val label = displayName?.trim()?.takeIf { it.isNotEmpty() } ?: uriName ?: trimmed
+                _pairProgress.value = PairProgress(
+                    target = label,
+                    peerFp = expectedFp,
+                    stage = PairStage.CONNECTING,
+                    sasCode = null,
+                )
 
-            val peerName = resp.optString("name", "Dropline Device")
-            val trusted = TrustedPeer(
-                deviceId = peerFp.take(16),
-                name = peerName,
-                os = OsKind.parse(resp.optString("os")),
-                fingerprint = peerFp,
-                lanIp = DroplineProtocol.optNonEmpty(resp, "lan_ip")
-                    ?: endpoints.firstOrNull { e -> e.kind == LinkKind.LAN || e.kind == LinkKind.DIRECT }?.host,
-                tailscaleIp = DroplineProtocol.optNonEmpty(resp, "tailscale_ip")
-                    ?: endpoints.firstOrNull { e -> e.kind == LinkKind.TAILSCALE }?.host,
-                magicDns = DroplineProtocol.optNonEmpty(resp, "magic_dns"),
-                port = resp.optInt("port", DroplineConstants.DEFAULT_PORT),
-                pairedAtMs = System.currentTimeMillis(),
-            )
-            saveTrustedPeer(trusted)
-            val code = DeviceIdentity.sasCode(identity.fingerprint, peerFp)
-            emitActivity(peerName, ActivityKind.PAIRED, "Paired via ${link.label}", "SAS $code")
-            callbacks.onPaired(peerName)
-            trusted to code
+                val (sock, link, peerFp) = DroplineTls.connectToEndpoints(endpoints, sslContext)
+                sock.use {
+                    if (expectedFp != null && !peerFp.equals(expectedFp, ignoreCase = true)) {
+                        throw IllegalStateException("Peer certificate fingerprint does not match pairing URI")
+                    }
+                    val code = DeviceIdentity.sasCode(identity.fingerprint, peerFp)
+                    val ips = advertisedIps()
+                    val req = DroplineProtocol.pairRequest(
+                        name = _config.value.deviceName,
+                        os = OsKind.ANDROID,
+                        port = listeningPort,
+                        lanIp = ips.lanIp,
+                        tailscaleIp = ips.tailscaleIp,
+                        magicDns = null,
+                    )
+                    DroplineProtocol.writeEnvelope(it.outputStream, req)
+                    _pairProgress.value = PairProgress(
+                        target = label,
+                        peerFp = peerFp,
+                        stage = PairStage.WAITING_FOR_APPROVAL,
+                        sasCode = code,
+                    )
+                    it.soTimeout = 65_000
+                    val resp = DroplineProtocol.readEnvelope(it.inputStream)
+                    if (resp.optString("type") != "pair_response") {
+                        throw IllegalStateException("Unexpected response to pair request")
+                    }
+                    if (!resp.optBoolean("accepted", false)) {
+                        throw IllegalStateException(DroplineProtocol.optNonEmpty(resp, "reason") ?: "Pairing declined")
+                    }
+
+                    val peerName = resp.optString("name", "Dropline Device")
+                    val trusted = TrustedPeer(
+                        deviceId = peerFp.take(16),
+                        name = peerName,
+                        os = OsKind.parse(resp.optString("os")),
+                        fingerprint = peerFp,
+                        lanIp = DroplineProtocol.optNonEmpty(resp, "lan_ip")
+                            ?: endpoints.firstOrNull { e -> e.kind == LinkKind.LAN || e.kind == LinkKind.DIRECT }?.host,
+                        tailscaleIp = DroplineProtocol.optNonEmpty(resp, "tailscale_ip")
+                            ?: endpoints.firstOrNull { e -> e.kind == LinkKind.TAILSCALE }?.host,
+                        magicDns = DroplineProtocol.optNonEmpty(resp, "magic_dns"),
+                        port = resp.optInt("port", DroplineConstants.DEFAULT_PORT),
+                        pairedAtMs = System.currentTimeMillis(),
+                    )
+                    saveTrustedPeer(trusted)
+                    emitActivity(peerName, ActivityKind.PAIRED, "Paired via ${link.label}", "SAS $code")
+                    callbacks.onPaired(peerName)
+                    trusted to code
+                }
+            } finally {
+                _pairProgress.value = null
+            }
         }
-    }
 
     suspend fun sendFiles(peerFp: String, files: List<OutgoingFile>): List<String> = withContext(Dispatchers.IO) {
         require(files.isNotEmpty()) { "No files selected" }

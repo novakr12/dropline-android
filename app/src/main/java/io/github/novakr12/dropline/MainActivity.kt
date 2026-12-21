@@ -64,6 +64,11 @@ class MainActivity : AppCompatActivity() {
     private lateinit var pendingDetail: TextView
     private lateinit var btnAccept: View
     private lateinit var btnDecline: View
+    private lateinit var outgoingPairBanner: View
+    private lateinit var outgoingPairTitle: TextView
+    private lateinit var outgoingPairDetail: TextView
+    private lateinit var outgoingPairSas: TextView
+    private lateinit var btnManualPair: TextView
     private lateinit var emptyPeers: View
     private lateinit var emptyActivity: View
     private lateinit var sendTargetLabel: TextView
@@ -142,6 +147,11 @@ class MainActivity : AppCompatActivity() {
         pendingDetail = findViewById(R.id.pendingDetail)
         btnAccept = findViewById(R.id.btnAccept)
         btnDecline = findViewById(R.id.btnDecline)
+        outgoingPairBanner = findViewById(R.id.outgoingPairBanner)
+        outgoingPairTitle = findViewById(R.id.outgoingPairTitle)
+        outgoingPairDetail = findViewById(R.id.outgoingPairDetail)
+        outgoingPairSas = findViewById(R.id.outgoingPairSas)
+        btnManualPair = findViewById(R.id.btnManualPair)
         emptyPeers = findViewById(R.id.emptyPeers)
         emptyActivity = findViewById(R.id.emptyActivity)
         sendTargetLabel = findViewById(R.id.sendTargetLabel)
@@ -175,7 +185,7 @@ class MainActivity : AppCompatActivity() {
             onClip = { peer -> sendCurrentClipboard(peer.fingerprint) },
             onPair = { peer ->
                 val target = peer.primaryHost()
-                if (target != null) pairWith(target) else showToast("No address for ${peer.name}", true)
+                if (target != null) pairWith(target, peer.name) else showToast("No address for ${peer.name}", true)
             },
             onUnpair = { peer -> engine.unpair(peer.fingerprint) },
         )
@@ -362,6 +372,32 @@ class MainActivity : AppCompatActivity() {
                     }
                 }
                 launch {
+                    engine.pairProgress.collect { prog ->
+                        if (prog == null) {
+                            outgoingPairBanner.visibility = View.GONE
+                            btnManualPair.isEnabled = true
+                            btnManualPair.alpha = 1f
+                            btnManualPair.text = "Pair"
+                        } else {
+                            outgoingPairBanner.visibility = View.VISIBLE
+                            outgoingPairTitle.text = "Pairing with ${prog.target}"
+                            outgoingPairDetail.text = when (prog.stage) {
+                                io.github.novakr12.dropline.core.PairStage.CONNECTING -> "Connecting…"
+                                io.github.novakr12.dropline.core.PairStage.WAITING_FOR_APPROVAL -> "Waiting for approval on other device"
+                            }
+                            if (prog.sasCode != null) {
+                                outgoingPairSas.visibility = View.VISIBLE
+                                outgoingPairSas.text = "SAS ${prog.sasCode}"
+                            } else {
+                                outgoingPairSas.visibility = View.GONE
+                            }
+                            btnManualPair.isEnabled = false
+                            btnManualPair.alpha = 0.55f
+                            btnManualPair.text = "Pairing…"
+                        }
+                    }
+                }
+                launch {
                     engine.transfer.collect { prog ->
                         if (prog == null) {
                             transferCard.visibility = View.GONE
@@ -465,9 +501,10 @@ class MainActivity : AppCompatActivity() {
         if (idx == 2) updateLocalPairCard()
     }
 
-    private fun pairWith(target: String) {
+    private fun pairWith(target: String, displayName: String? = null) {
+        if (engine.pairProgress.value != null) return
         lifecycleScope.launch {
-            runCatching { engine.pairTarget(target) }
+            runCatching { engine.pairTarget(target, displayName) }
                 .onSuccess { (peer, sas) ->
                     selectedFp = peer.fingerprint
                     showToast("Paired with ${peer.name} (SAS $sas)", false)

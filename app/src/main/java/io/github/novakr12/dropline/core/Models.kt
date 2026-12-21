@@ -104,6 +104,18 @@ enum class TransferDirection {
     RECEIVE,
 }
 
+enum class PairStage {
+    CONNECTING,
+    WAITING_FOR_APPROVAL,
+}
+
+data class PairProgress(
+    val target: String,
+    val peerFp: String?,
+    val stage: PairStage,
+    val sasCode: String?,
+)
+
 data class TransferProgress(
     val transferId: String,
     val peerName: String,
