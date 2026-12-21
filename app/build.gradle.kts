@@ -2,6 +2,8 @@ plugins {
     id("com.android.application")
 }
 
+val keystore = System.getenv("DROPLINE_KEYSTORE")
+
 android {
     namespace = "io.github.novakr12.dropline"
     compileSdk = 37
@@ -14,11 +16,23 @@ android {
         versionName = "0.1.0"
     }
 
+    signingConfigs {
+        if (keystore != null) {
+            create("release") {
+                storeFile = file(keystore)
+                storePassword = System.getenv("DROPLINE_KEYSTORE_PASSWORD")
+                keyAlias = System.getenv("DROPLINE_KEY_ALIAS")
+                keyPassword = System.getenv("DROPLINE_KEY_PASSWORD")
+            }
+        }
+    }
+
     buildTypes {
         release {
             isMinifyEnabled = true
             isShrinkResources = true
             proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"))
+            if (keystore != null) signingConfig = signingConfigs.getByName("release")
         }
     }
 

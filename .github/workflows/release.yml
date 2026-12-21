@@ -1,0 +1,71 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  release:
+    name: Build and publish the APK
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v7
+      - uses: gradle/actions/wrapper-validation@v6
+      - name: Check the version
+        run: |
+          version="${GITHUB_REF_NAME#v}"
+          found=$(sed -n 's/^ *versionName = "\(.*\)"$/\1/p' app/build.gradle.kts)
+          if [ "$found" != "$version" ]; then
+            echo "Tag $GITHUB_REF_NAME doesn't match versionName $found in app/build.gradle.kts"
+            exit 1
+          fi
+      - name: Check the signing secrets
+        env:
+          KEYSTORE_BASE64: ${{ secrets.DROPLINE_KEYSTORE_BASE64 }}
+        run: |
+          if [ -z "$KEYSTORE_BASE64" ]; then
+            echo "The DROPLINE_KEYSTORE_BASE64 secret is missing. See Signing in the README."
+            exit 1
+          fi
+          echo "$KEYSTORE_BASE64" | base64 -d > "$RUNNER_TEMP/release.keystore"
+      - uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: "21"
+      - uses: gradle/actions/setup-gradle@v6
+      - name: Build
+        env:
+          DROPLINE_KEYSTORE: ${{ runner.temp }}/release.keystore
+          DROPLINE_KEYSTORE_PASSWORD: ${{ secrets.DROPLINE_KEYSTORE_PASSWORD }}
+          DROPLINE_KEY_ALIAS: ${{ secrets.DROPLINE_KEY_ALIAS }}
+          DROPLINE_KEY_PASSWORD: ${{ secrets.DROPLINE_KEY_PASSWORD }}
+        run: ./gradlew --no-daemon testDebugUnitTest lintDebug assembleRelease
+      - name: Publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          version="${GITHUB_REF_NAME#v}"
+          mkdir -p release
+          cp app/build/outputs/apk/release/app-release.apk "release/dropline-$version.apk"
+          (cd release && sha256sum -- *.apk > SHA256SUMS)
+          if gh release view "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release upload "$GITHUB_REF_NAME" release/* --repo "$GITHUB_REPOSITORY" --clobber
+            gh release edit "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --title "Dropline for Android $version"
+          else
+            gh release create "$GITHUB_REF_NAME" release/* \
+              --repo "$GITHUB_REPOSITORY" \
+              --verify-tag \
+              --title "Dropline for Android $version" \
+              --generate-notes
+          fi

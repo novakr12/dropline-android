@@ -19,6 +19,21 @@ Native Android companion app for [Dropline](https://github.com/novakr12/dropline
 
 Debug APK: `app/build/outputs/apk/debug/app-debug.apk`
 
+## Signing
+
+Release builds in GitHub Actions require four repository secrets:
+
+- `DROPLINE_KEYSTORE_BASE64`: base64-encoded release keystore (`base64 -w0 release.keystore`)
+- `DROPLINE_KEYSTORE_PASSWORD`: keystore password
+- `DROPLINE_KEY_ALIAS`: key alias inside the keystore
+- `DROPLINE_KEY_PASSWORD`: key password
+
+Generate a keystore locally with:
+
+```bash
+keytool -genkeypair -v -keystore release.keystore -alias dropline -keyalg RSA -keysize 2048 -validity 10000
+```
+
 ## License
 
 AGPL-3.0-or-later
