@@ -1,5 +1,6 @@
 package io.github.novakr12.dropline
 
+import io.github.novakr12.dropline.core.BackupItem
 import io.github.novakr12.dropline.core.DroplineCallbacks
 import io.github.novakr12.dropline.core.DroplineEngine
 import io.github.novakr12.dropline.core.DroplineProtocol
@@ -10,6 +11,7 @@ import io.github.novakr12.dropline.core.NetworkIps
 import io.github.novakr12.dropline.core.OutgoingFile
 import io.github.novakr12.dropline.core.PeerEndpoint
 import io.github.novakr12.dropline.core.PeerStorage
+import io.github.novakr12.dropline.core.PhotoBackup
 import io.github.novakr12.dropline.core.ReceivedFileHandle
 import io.github.novakr12.dropline.core.removeAbandonedParts
 import io.github.novakr12.dropline.core.reserveFile
@@ -205,6 +207,37 @@ class TransferTest {
             phone.stop()
             desktop.stop()
         }
+    }
+
+    @Test
+    fun backupContinuesWhereItStoppedAndSkipsUnreadablePhotos() = runBlocking {
+        pair()
+        val opened = mutableListOf<String>()
+        val items = listOf("a.jpg", "deleted.jpg", "b.jpg", "c.mp4").map { name ->
+            BackupItem(key = name, relPath = name) {
+                opened += name
+                if (name == "deleted.jpg") throw IOException("gone")
+                ByteArrayInputStream(name.toByteArray())
+            }
+        }
+        val computer = receiver.identity.fingerprint
+        val dir = File(root, "sender")
+
+        var checks = 0
+        val first = PhotoBackup(sender, dir).run(computer, { items }) { if (++checks > 3) "no Wi-Fi" else null }
+        assertEquals("2 of 4 backed up. Stopped: no Wi-Fi", first)
+
+        opened.clear()
+        val second = PhotoBackup(sender, dir).run(computer, { items }) { null }
+        assertEquals("3 of 4 backed up. 1 could not be read.", second)
+        assertEquals(setOf("deleted.jpg", "c.mp4"), opened.toSet())
+        assertEquals(setOf("a.jpg", "b.jpg", "c.mp4"), downloads.list()!!.toSet())
+
+        receiver.stop()
+        val offline = PhotoBackup(sender, dir, retryDelayMs = 1L)
+        val third = offline.run(computer, { items.takeLast(1) + BackupItem("new", "new.jpg") { "x".byteInputStream() } }) { null }
+        assertEquals("1 of 2 backed up. Stopped: can't reach the computer", third)
+        assertEquals(false, offline.state.value!!.running)
     }
 
     @Test

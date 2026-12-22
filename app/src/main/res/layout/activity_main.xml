@@ -541,6 +541,57 @@
                     </LinearLayout>
                 </LinearLayout>
 
+                <!-- Photo Backup Card -->
+                <LinearLayout
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="10dp"
+                    android:background="@drawable/bg_card"
+                    android:orientation="vertical"
+                    android:padding="14dp">
+
+                    <LinearLayout
+                        android:layout_width="match_parent"
+                        android:layout_height="wrap_content"
+                        android:gravity="center_vertical"
+                        android:orientation="horizontal">
+
+                        <TextView
+                            android:layout_width="0dp"
+                            android:layout_height="wrap_content"
+                            android:layout_weight="1"
+                            android:text="Photo backup"
+                            android:textColor="@color/dl_text"
+                            android:textSize="14sp"
+                            android:textStyle="bold" />
+
+                        <TextView
+                            android:id="@+id/btnBackup"
+                            android:layout_width="wrap_content"
+                            android:layout_height="wrap_content"
+                            android:background="@drawable/bg_btn_primary"
+                            android:clickable="true"
+                            android:focusable="true"
+                            android:gravity="center"
+                            android:minWidth="112dp"
+                            android:paddingHorizontal="14dp"
+                            android:paddingVertical="9dp"
+                            android:text="Back up now"
+                            android:textColor="@color/dl_on_accent"
+                            android:textSize="12sp"
+                            android:textStyle="bold" />
+                    </LinearLayout>
+
+                    <TextView
+                        android:id="@+id/backupStatus"
+                        android:layout_width="match_parent"
+                        android:layout_height="wrap_content"
+                        android:layout_marginTop="8dp"
+                        android:text="Copies camera photos and videos to your computer over Wi-Fi. Nothing is deleted."
+                        android:textColor="@color/dl_muted"
+                        android:textSize="12sp" />
+                </LinearLayout>
+
                 <!-- Settings Card -->
                 <LinearLayout
                     android:layout_width="match_parent"

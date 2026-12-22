@@ -452,17 +452,26 @@ class DroplineEngine(
             }
         }
 
-    suspend fun sendFiles(peerFp: String, files: List<OutgoingFile>): List<String> = withContext(Dispatchers.IO) {
+    suspend fun sendFiles(
+        peerFp: String,
+        files: List<OutgoingFile>,
+        backup: Boolean = false,
+        report: (TransferProgress) -> Unit = { _transfer.value = it },
+    ): List<String> = withContext(Dispatchers.IO) {
         require(files.isNotEmpty()) { "No files selected" }
         val (peerName, _) = resolveEndpoints(peerFp)
         val transferId = "${java.lang.Long.toHexString(System.currentTimeMillis())}-${nextId.getAndIncrement()}"
         try {
-            sendFilesInner(peerFp, files, transferId, peerName)
+            sendFilesInner(peerFp, files, transferId, peerName, backup, report)
         } catch (e: Throwable) {
-            _transfer.value = TransferProgress(
-                transferId, peerName, TransferDirection.SEND, "", 0, files.size,
-                0L, 0L, finished = true, error = e.message ?: "Send failed",
-            )
+            if (!backup) {
+                report(
+                    TransferProgress(
+                        transferId, peerName, TransferDirection.SEND, "", 0, files.size,
+                        0L, 0L, finished = true, error = e.message ?: "Send failed",
+                    )
+                )
+            }
             throw e
         }
     }
@@ -472,17 +481,21 @@ class DroplineEngine(
         files: List<OutgoingFile>,
         transferId: String,
         peerName: String,
+        backup: Boolean,
+        report: (TransferProgress) -> Unit,
     ): List<String> {
-        _transfer.value = TransferProgress(
-            transferId = transferId,
-            peerName = peerName,
-            direction = TransferDirection.SEND,
-            currentFile = "Preparing…",
-            filesDone = 0,
-            filesTotal = files.size,
-            bytesDone = 0L,
-            bytesTotal = 0L,
-            finished = false,
+        report(
+            TransferProgress(
+                transferId = transferId,
+                peerName = peerName,
+                direction = TransferDirection.SEND,
+                currentFile = "Preparing…",
+                filesDone = 0,
+                filesTotal = files.size,
+                bytesDone = 0L,
+                bytesTotal = 0L,
+                finished = false,
+            )
         )
 
         val metas = mutableListOf<FileMeta>()
@@ -497,7 +510,7 @@ class DroplineEngine(
         val (_, sock, link) = connectVerified(peerFp)
         return sock.use {
             it.soTimeout = 65_000 // The other side has 60 s to approve.
-            val offer = DroplineProtocol.fileOffer(transferId, metas, totalBytes)
+            val offer = DroplineProtocol.fileOffer(transferId, metas, totalBytes, backup)
             val offerBytes = offer.toString().toByteArray(StandardCharsets.UTF_8).size
             check(offerBytes <= DroplineConstants.MAX_TRUSTED_ENVELOPE_BYTES) {
                 "Too many files for one transfer; send fewer at a time"
@@ -522,7 +535,7 @@ class DroplineEngine(
                 }
                 try {
                     val sendError = runCatching {
-                        sendFileContents(it, files, metas, transferId, peerName) { reply.isCompleted }
+                        sendFileContents(it, files, metas, transferId, peerName, report) { reply.isCompleted }
                     }.exceptionOrNull()
                     val patience = if (sendError == null) CONFIRM_TIMEOUT_MS else FAILURE_REASON_TIMEOUT_MS
                     val answer = withTimeoutOrNull(patience) { reply.await() }
@@ -544,9 +557,12 @@ class DroplineEngine(
                     for (i in 0 until savedArr.length()) add(savedArr.optString(i))
                 }
             }
-            _transfer.value = TransferProgress(
-                transferId, peerName, TransferDirection.SEND, "", files.size, files.size,
-                totalBytes, totalBytes, finished = true,
+            if (backup) return@use saved
+            report(
+                TransferProgress(
+                    transferId, peerName, TransferDirection.SEND, "", files.size, files.size,
+                    totalBytes, totalBytes, finished = true,
+                )
             )
             val summary = if (files.size == 1) metas[0].relPath else "${files.size} files"
             emitActivity(peerName, ActivityKind.FILE_SENT, summary, "${formatBytes(totalBytes)} via ${link.label}")
@@ -560,6 +576,7 @@ class DroplineEngine(
         metas: List<FileMeta>,
         transferId: String,
         peerName: String,
+        report: (TransferProgress) -> Unit,
         stopped: () -> Boolean,
     ) {
         val totalBytes = metas.sumOf { it.size }
@@ -574,16 +591,18 @@ class DroplineEngine(
                     localDone += chunk
                     val now = System.currentTimeMillis()
                     if (now - lastEmit >= 80 || bytesDone + localDone == totalBytes) {
-                        _transfer.value = TransferProgress(
-                            transferId = transferId,
-                            peerName = peerName,
-                            direction = TransferDirection.SEND,
-                            currentFile = meta.relPath,
-                            filesDone = idx,
-                            filesTotal = files.size,
-                            bytesDone = bytesDone + localDone,
-                            bytesTotal = totalBytes,
-                            finished = false,
+                        report(
+                            TransferProgress(
+                                transferId = transferId,
+                                peerName = peerName,
+                                direction = TransferDirection.SEND,
+                                currentFile = meta.relPath,
+                                filesDone = idx,
+                                filesTotal = files.size,
+                                bytesDone = bytesDone + localDone,
+                                bytesTotal = totalBytes,
+                                finished = false,
+                            )
                         )
                         lastEmit = now
                     }

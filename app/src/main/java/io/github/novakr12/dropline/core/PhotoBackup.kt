@@ -1,0 +1,116 @@
+package io.github.novakr12.dropline.core
+
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import java.io.File
+import java.io.IOException
+import java.io.InputStream
+import java.util.Locale
+
+data class BackupItem(
+    val key: String,
+    val relPath: String,
+    val open: () -> InputStream,
+)
+
+data class BackupState(
+    val running: Boolean,
+    val message: String,
+)
+
+private class UnreadableFileException(cause: Exception) : IOException(cause)
+
+class PhotoBackup(
+    private val engine: DroplineEngine,
+    private val dir: File,
+    private val retryDelayMs: Long = 3_000L,
+) {
+    private val _state = MutableStateFlow<BackupState?>(null)
+    val state: StateFlow<BackupState?> = _state.asStateFlow()
+
+    fun forget(peerFp: String) {
+        doneFile(peerFp).delete()
+    }
+
+    suspend fun run(peerFp: String, findItems: () -> List<BackupItem>, blocked: () -> String?): String {
+        var done = 0
+        var total = 0
+        var result = "Backup failed"
+        try {
+            _state.value = BackupState(running = true, message = "Looking for photos…")
+            val items = findItems()
+            val doneFile = doneFile(peerFp)
+            val finished = if (doneFile.exists()) doneFile.readLines().toSet() else emptySet()
+            val remaining = items.filter { it.key !in finished }
+            total = items.size
+            done = total - remaining.size
+            var unreadable = 0
+            for (item in remaining) {
+                blocked()?.let { error(it) }
+                try {
+                    sendWithRetries(peerFp, item, "${done + unreadable + 1} of $total")
+                    doneFile.appendText("${item.key}\n")
+                    done++
+                } catch (_: UnreadableFileException) {
+                    unreadable++
+                }
+            }
+            result = when {
+                total == 0 -> "No photos or videos found in your Camera folder"
+                unreadable > 0 -> "$done of $total backed up. $unreadable could not be read."
+                remaining.isEmpty() -> "Nothing new. All $total are backed up."
+                else -> "All $total backed up. ${remaining.size} new."
+            }
+        } catch (e: CancellationException) {
+            result = "Stopped. $done of $total backed up."
+            throw e
+        } catch (e: Exception) {
+            val lostConnection = generateSequence<Throwable>(e) { it.cause }.any { it is IOException }
+            val reason = if (lostConnection) "can't reach the computer" else e.message
+            result = "$done of $total backed up. Stopped: $reason"
+        } finally {
+            _state.value = BackupState(running = false, message = result)
+        }
+        return result
+    }
+
+    private suspend fun sendWithRetries(peerFp: String, item: BackupItem, position: String) {
+        val context = currentCoroutineContext()
+        val name = item.relPath.substringAfterLast('/')
+        val file = OutgoingFile(item.relPath) {
+            try {
+                item.open()
+            } catch (e: Exception) {
+                throw UnreadableFileException(e)
+            }
+        }
+        for (attempt in 1..MAX_ATTEMPTS) {
+            try {
+                engine.sendFiles(peerFp, listOf(file), backup = true) { progress ->
+                    context.ensureActive()
+                    val percent = if (progress.bytesTotal > 0) progress.bytesDone * 100 / progress.bytesTotal else 0
+                    _state.value = BackupState(running = true, message = "$position · $name · $percent%")
+                }
+                return
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: UnreadableFileException) {
+                throw e
+            } catch (e: Exception) {
+                if (attempt == MAX_ATTEMPTS) throw e
+                delay(retryDelayMs)
+            }
+        }
+    }
+
+    private fun doneFile(peerFp: String) = File(dir, "photo-backup-${peerFp.lowercase(Locale.ROOT)}.txt")
+
+    companion object {
+        private const val MAX_ATTEMPTS = 3
+    }
+}

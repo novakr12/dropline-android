@@ -9,11 +9,13 @@ import android.content.ClipboardManager
 import android.content.ContentValues
 import android.content.Context
 import android.content.Intent
+import android.net.ConnectivityManager
 import android.net.Uri
 import android.os.Build
 import android.os.Environment
 import android.os.Handler
 import android.os.Looper
+import android.os.PowerManager
 import android.provider.MediaStore
 import android.widget.Toast
 import androidx.core.app.NotificationCompat
@@ -21,11 +23,13 @@ import androidx.core.content.ContextCompat
 import io.github.novakr12.dropline.core.DroplineCallbacks
 import io.github.novakr12.dropline.core.DroplineEngine
 import io.github.novakr12.dropline.core.NsdDiscovery
+import io.github.novakr12.dropline.core.PhotoBackup
 import io.github.novakr12.dropline.core.ReceivedFileHandle
 import io.github.novakr12.dropline.core.removeAbandonedParts
 import io.github.novakr12.dropline.core.reserveFile
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.launch
 import java.io.File
@@ -38,6 +42,9 @@ class DroplineApp : Application(), DroplineCallbacks {
         private set
     lateinit var nsd: NsdDiscovery
         private set
+    lateinit var photoBackup: PhotoBackup
+        private set
+    private var backupJob: Job? = null
 
     private val appScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val mainHandler = Handler(Looper.getMainLooper())
@@ -53,6 +60,7 @@ class DroplineApp : Application(), DroplineCallbacks {
             callbacks = this,
         )
         nsd = NsdDiscovery(this, engine)
+        photoBackup = PhotoBackup(engine, filesDir)
         appScope.launch {
             removeAbandonedParts(legacyDownloadDir())
             engine.start()
@@ -70,6 +78,35 @@ class DroplineApp : Application(), DroplineCallbacks {
 
     fun stopReceiverService() {
         stopService(Intent(this, DroplineService::class.java))
+    }
+
+    fun startPhotoBackup(peerFp: String) {
+        if (backupJob?.isActive == true) return
+        val network = getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
+        val wakeLock = (getSystemService(Context.POWER_SERVICE) as PowerManager)
+            .newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "dropline:photo-backup")
+            .apply { setReferenceCounted(false) }
+        startReceiverService()
+        backupJob = appScope.launch {
+            try {
+                val result = photoBackup.run(
+                    peerFp,
+                    findItems = { findCameraPhotos(engine.config.value.deviceName) },
+                    blocked = {
+                        wakeLock.acquire(WAKE_LOCK_MS)
+                        if (network.isActiveNetworkMetered) "connect to Wi-Fi to continue" else null
+                    },
+                )
+                postNotification("Photo backup", result)
+            } finally {
+                wakeLock.release()
+                if (!engine.config.value.receiveInBackground) stopReceiverService()
+            }
+        }
+    }
+
+    fun stopPhotoBackup() {
+        backupJob?.cancel()
     }
 
     private fun createNotificationChannels() {
@@ -259,6 +296,7 @@ class DroplineApp : Application(), DroplineCallbacks {
     }
 
     companion object {
+        private const val WAKE_LOCK_MS = 30 * 60_000L
         const val CHANNEL_BG = "dropline_bg"
         const val CHANNEL_EVENTS = "dropline_events"
     }

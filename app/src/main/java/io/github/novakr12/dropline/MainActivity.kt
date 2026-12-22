@@ -30,6 +30,7 @@ import androidx.recyclerview.widget.LinearLayoutManager
 import androidx.recyclerview.widget.RecyclerView
 import io.github.novakr12.dropline.core.DiscoveredPeer
 import io.github.novakr12.dropline.core.DroplineConstants
+import io.github.novakr12.dropline.core.OsKind
 import io.github.novakr12.dropline.core.OutgoingFile
 import io.github.novakr12.dropline.core.PairingInfo
 import io.github.novakr12.dropline.core.PendingKind
@@ -53,6 +54,7 @@ class MainActivity : AppCompatActivity() {
     private var selectedFp: String? = null
     private var currentPeers: List<DiscoveredPeer> = emptyList()
     private var currentTab = 0
+    private var backupFp: String? = null
     private var lastQrUri: String? = null
     private var lastQrBitmap: Bitmap? = null
 
@@ -83,6 +85,8 @@ class MainActivity : AppCompatActivity() {
     private lateinit var localIpsText: TextView
     private lateinit var localQrImage: ImageView
     private lateinit var toastBar: TextView
+    private lateinit var btnBackup: TextView
+    private lateinit var backupStatus: TextView
     private lateinit var tabDevices: View
     private lateinit var tabActivity: View
     private lateinit var tabPair: View
@@ -107,12 +111,17 @@ class MainActivity : AppCompatActivity() {
         ActivityResultContracts.RequestPermission()
     ) { }
 
+    private val photoPermLauncher = registerForActivityResult(
+        ActivityResultContracts.RequestMultiplePermissions()
+    ) { startBackupIfAllowed() }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
         setContentView(R.layout.activity_main)
 
         selectedFp = savedInstanceState?.getString(STATE_SELECTED_FP)
+        backupFp = savedInstanceState?.getString(STATE_BACKUP_FP)
         currentTab = savedInstanceState?.getInt(STATE_CURRENT_TAB, 0) ?: 0
 
         val root = findViewById<View>(R.id.rootContainer)
@@ -166,6 +175,8 @@ class MainActivity : AppCompatActivity() {
         localIpsText = findViewById(R.id.localIpsText)
         localQrImage = findViewById(R.id.localQrImage)
         toastBar = findViewById(R.id.toastBar)
+        btnBackup = findViewById(R.id.btnBackup)
+        backupStatus = findViewById(R.id.backupStatus)
         tabDevices = findViewById(R.id.tabDevices)
         tabActivity = findViewById(R.id.tabActivity)
         tabPair = findViewById(R.id.tabPair)
@@ -189,7 +200,10 @@ class MainActivity : AppCompatActivity() {
                 val target = peer.primaryHost()
                 if (target != null) pairWith(target, peer.name) else showToast("No address for ${peer.name}", true)
             },
-            onUnpair = { peer -> engine.unpair(peer.fingerprint) },
+            onUnpair = { peer ->
+                engine.unpair(peer.fingerprint)
+                app.photoBackup.forget(peer.fingerprint)
+            },
         )
         peersRecycler.layoutManager = LinearLayoutManager(this)
         peersRecycler.adapter = peerAdapter
@@ -269,6 +283,10 @@ class MainActivity : AppCompatActivity() {
             copyText(engine.pairingUri(), "Pairing URI copied")
         }
 
+        btnBackup.setOnClickListener {
+            if (app.photoBackup.state.value?.running == true) app.stopPhotoBackup() else chooseBackupComputer()
+        }
+
         val nameInput = findViewById<EditText>(R.id.settingName)
         val portInput = findViewById<EditText>(R.id.settingPort)
         val autoAcceptCheck = findViewById<CheckBox>(R.id.checkAutoAccept)
@@ -318,6 +336,7 @@ class MainActivity : AppCompatActivity() {
         super.onSaveInstanceState(outState)
         outState.putInt(STATE_CURRENT_TAB, currentTab)
         selectedFp?.let { outState.putString(STATE_SELECTED_FP, it) }
+        backupFp?.let { outState.putString(STATE_BACKUP_FP, it) }
     }
 
     override fun onNewIntent(intent: Intent) {
@@ -437,9 +456,41 @@ class MainActivity : AppCompatActivity() {
                     }
                 }
                 launch {
+                    app.photoBackup.state.collect { state ->
+                        btnBackup.text = if (state?.running == true) "Stop" else "Back up now"
+                        if (state != null) backupStatus.text = state.message
+                    }
+                }
+                launch {
                     engine.notices.collect { msg -> showToast(msg, false) }
                 }
             }
+        }
+    }
+
+    private fun chooseBackupComputer() {
+        val computers = currentPeers.filter { it.paired && it.os != OsKind.ANDROID }
+        when (computers.size) {
+            0 -> showToast("Pair with a computer first", true)
+            1 -> requestBackup(computers.single().fingerprint)
+            else -> AlertDialog.Builder(this)
+                .setTitle("Back up to")
+                .setItems(computers.map { it.name }.toTypedArray()) { _, i -> requestBackup(computers[i].fingerprint) }
+                .show()
+        }
+    }
+
+    private fun requestBackup(peerFp: String) {
+        backupFp = peerFp
+        if (canReadAllPhotos()) startBackupIfAllowed() else photoPermLauncher.launch(photoPermissions)
+    }
+
+    private fun startBackupIfAllowed() {
+        val fp = backupFp ?: return
+        if (canReadAllPhotos()) {
+            app.startPhotoBackup(fp)
+        } else {
+            showToast("Allow access to all photos and videos in Android settings", true)
         }
     }
 
@@ -593,5 +644,6 @@ class MainActivity : AppCompatActivity() {
     companion object {
         private const val STATE_CURRENT_TAB = "current_tab"
         private const val STATE_SELECTED_FP = "selected_fp"
+        private const val STATE_BACKUP_FP = "backup_fp"
     }
 }
