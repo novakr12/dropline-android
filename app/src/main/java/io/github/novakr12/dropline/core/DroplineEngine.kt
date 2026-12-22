@@ -21,7 +21,9 @@ import kotlinx.coroutines.withTimeoutOrNull
 import java.io.File
 import java.io.InputStream
 import java.io.OutputStream
+import java.io.IOException
 import java.net.InetSocketAddress
+import java.net.SocketTimeoutException
 import java.nio.charset.StandardCharsets
 import java.util.Locale
 import java.util.concurrent.ConcurrentHashMap
@@ -382,7 +384,10 @@ class DroplineEngine(
                     if (expectedFp != null && !peerFp.equals(expectedFp, ignoreCase = true)) {
                         throw IllegalStateException("Peer certificate fingerprint does not match pairing URI")
                     }
-                    val code = DeviceIdentity.sasCode(identity.fingerprint, peerFp)
+                    val alreadyTrusted = synchronized(lock) {
+                        trustedByFp.containsKey(peerFp.lowercase(Locale.ROOT))
+                    }
+                    val nonce = DeviceIdentity.randomNonce()
                     val ips = advertisedIps()
                     val req = DroplineProtocol.pairRequest(
                         name = _config.value.deviceName,
@@ -391,8 +396,19 @@ class DroplineEngine(
                         lanIp = ips.lanIp,
                         tailscaleIp = ips.tailscaleIp,
                         magicDns = null,
+                        commitment = DeviceIdentity.pairCommitment(identity.fingerprint, peerFp, nonce),
                     )
                     DroplineProtocol.writeEnvelope(it.outputStream, req)
+                    it.soTimeout = 10_000
+                    val peerNonce = try {
+                        DroplineProtocol.readEnvelope(it.inputStream)
+                            .takeIf { m -> m.optString("type") == "pair_nonce" }
+                            ?.let { m -> DroplineProtocol.optNonEmpty(m, "nonce") }
+                    } catch (_: SocketTimeoutException) {
+                        null
+                    } ?: throw IllegalStateException("No pairing reply; update Dropline on the other device")
+                    val code = DeviceIdentity.sasCode(identity.fingerprint, peerFp, nonce, peerNonce)
+                    DroplineProtocol.writeEnvelope(it.outputStream, DroplineProtocol.pairNonce(nonce))
                     _pairProgress.value = PairProgress(
                         target = label,
                         peerFp = peerFp,
@@ -409,6 +425,20 @@ class DroplineEngine(
                     }
 
                     val peerName = resp.optString("name", "Dropline Device")
+                    if (expectedFp == null && !alreadyTrusted) {
+                        _pairProgress.value = null
+                        val confirmed = awaitApproval(
+                            PendingRequest(
+                                id = nextId.getAndIncrement(),
+                                peerName = peerName,
+                                peerOs = OsKind.parse(resp.optString("os")),
+                                peerFp = peerFp,
+                                sasCode = code,
+                                kind = PendingKind.ConfirmPair,
+                            )
+                        )
+                        if (!confirmed) throw IllegalStateException("Pairing cancelled: code not confirmed")
+                    }
                     val trusted = TrustedPeer(
                         deviceId = peerFp.take(16),
                         name = peerName,
@@ -436,7 +466,23 @@ class DroplineEngine(
         require(files.isNotEmpty()) { "No files selected" }
         val (peerName, _) = resolveEndpoints(peerFp)
         val transferId = "${java.lang.Long.toHexString(System.currentTimeMillis())}-${nextId.getAndIncrement()}"
+        try {
+            sendFilesInner(peerFp, files, transferId, peerName)
+        } catch (e: Throwable) {
+            _transfer.value = TransferProgress(
+                transferId, peerName, TransferDirection.SEND, "", 0, files.size,
+                0L, 0L, finished = true, error = e.message ?: "Send failed",
+            )
+            throw e
+        }
+    }
 
+    private fun sendFilesInner(
+        peerFp: String,
+        files: List<OutgoingFile>,
+        transferId: String,
+        peerName: String,
+    ): List<String> {
         _transfer.value = TransferProgress(
             transferId = transferId,
             peerName = peerName,
@@ -459,9 +505,20 @@ class DroplineEngine(
         }
 
         val (_, sock, link) = connectVerified(peerFp)
-        sock.use {
-            DroplineProtocol.writeEnvelope(it.outputStream, DroplineProtocol.fileOffer(transferId, metas, totalBytes))
-            val accept = DroplineProtocol.readEnvelope(it.inputStream)
+        return sock.use {
+            it.soTimeout = 65_000 // The other side has 60 s to approve.
+            val offer = DroplineProtocol.fileOffer(transferId, metas, totalBytes)
+            val offerBytes = offer.toString().toByteArray(StandardCharsets.UTF_8).size
+            check(offerBytes <= DroplineConstants.MAX_TRUSTED_ENVELOPE_BYTES) {
+                "Too many files for one transfer; send fewer at a time"
+            }
+            val accept = try {
+                DroplineProtocol.writeEnvelope(it.outputStream, offer)
+                DroplineProtocol.readEnvelope(it.inputStream)
+            } catch (e: IOException) {
+                if (offerBytes <= DroplineConstants.MAX_ENVELOPE_BYTES) throw e
+                throw IOException("${e.message} (an older Dropline there can't take this many files; update it)", e)
+            }
             if (accept.optString("type") != "file_accept" || !accept.optBoolean("accepted", false)) {
                 throw IllegalStateException(DroplineProtocol.optNonEmpty(accept, "reason") ?: "Transfer declined")
             }
@@ -494,14 +551,10 @@ class DroplineEngine(
                 bytesDone += meta.size
             }
 
-            val complete = DroplineProtocol.readEnvelope(it.inputStream)
+            val complete =
+                DroplineProtocol.readEnvelope(it.inputStream, DroplineConstants.MAX_TRUSTED_ENVELOPE_BYTES)
             if (complete.optString("type") != "file_complete" || !complete.optBoolean("ok", false)) {
-                val err = DroplineProtocol.optNonEmpty(complete, "reason") ?: "Transfer failed on peer"
-                _transfer.value = TransferProgress(
-                    transferId, peerName, TransferDirection.SEND, "", 0, files.size,
-                    bytesDone, totalBytes, finished = true, error = err,
-                )
-                throw IllegalStateException(err)
+                throw IllegalStateException(DroplineProtocol.optNonEmpty(complete, "reason") ?: "Transfer failed on peer")
             }
 
             val savedArr = complete.optJSONArray("saved_paths")
@@ -532,7 +585,6 @@ class DroplineEngine(
                     "text",
                     bytes.size.toLong(),
                     sha256Hex(bytes),
-                    copiedAtMs = System.currentTimeMillis(),
                 ),
             )
             it.outputStream.write(bytes)
@@ -576,7 +628,14 @@ class DroplineEngine(
                 val peerFp = DroplineTls.peerFingerprint(sock)
                 val remoteHost = (sock.remoteSocketAddress as? InetSocketAddress)?.address?.hostAddress ?: ""
                 val trusted = synchronized(lock) { trustedByFp[peerFp.lowercase(Locale.ROOT)] }
-                val msg = DroplineProtocol.readEnvelope(sock.inputStream)
+                val msg = DroplineProtocol.readEnvelope(
+                    sock.inputStream,
+                    if (trusted != null) {
+                        DroplineConstants.MAX_TRUSTED_ENVELOPE_BYTES
+                    } else {
+                        DroplineConstants.MAX_ENVELOPE_BYTES
+                    },
+                )
                 sock.soTimeout = 30_000
 
                 when (msg.optString("type")) {
@@ -612,7 +671,25 @@ class DroplineEngine(
                         val lanIp = DroplineProtocol.optNonEmpty(msg, "lan_ip") ?: remoteHost.takeIf { it.isNotBlank() }
                         val tsIp = DroplineProtocol.optNonEmpty(msg, "tailscale_ip")
                         val dns = DroplineProtocol.optNonEmpty(msg, "magic_dns")
-                        val code = DeviceIdentity.sasCode(identity.fingerprint, peerFp)
+
+                        val commitment = DroplineProtocol.optNonEmpty(msg, "commitment")
+                        if (commitment == null) {
+                            DroplineProtocol.writeEnvelope(
+                                sock.outputStream,
+                                pairResponse(false, "update Dropline on this device to pair"),
+                            )
+                            return
+                        }
+                        val nonce = DeviceIdentity.randomNonce()
+                        DroplineProtocol.writeEnvelope(sock.outputStream, DroplineProtocol.pairNonce(nonce))
+                        val reveal = DroplineProtocol.readEnvelope(sock.inputStream)
+                        val peerNonce = reveal.optString("nonce")
+                        if (reveal.optString("type") != "pair_nonce" ||
+                            DeviceIdentity.pairCommitment(peerFp, identity.fingerprint, peerNonce) != commitment
+                        ) {
+                            return
+                        }
+                        val code = DeviceIdentity.sasCode(peerFp, identity.fingerprint, peerNonce, nonce)
 
                         val accepted = trusted != null || awaitApproval(
                             PendingRequest(
@@ -641,19 +718,9 @@ class DroplineEngine(
                             emitActivity(name, ActivityKind.PAIRED, "Paired", "SAS $code")
                             callbacks.onPaired(name)
                         }
-                        val ips = advertisedIps()
                         DroplineProtocol.writeEnvelope(
                             sock.outputStream,
-                            DroplineProtocol.pairResponse(
-                                accepted = accepted,
-                                name = _config.value.deviceName,
-                                os = OsKind.ANDROID,
-                                port = listeningPort,
-                                lanIp = ips.lanIp,
-                                tailscaleIp = ips.tailscaleIp,
-                                magicDns = null,
-                                reason = if (accepted) null else "pairing declined",
-                            ),
+                            pairResponse(accepted, if (accepted) null else "pairing declined"),
                         )
                     }
                     "file_offer" -> {
@@ -667,7 +734,7 @@ class DroplineEngine(
                                 peerName = peerName,
                                 peerOs = trusted?.os ?: OsKind.UNKNOWN,
                                 peerFp = peerFp,
-                                sasCode = DeviceIdentity.sasCode(identity.fingerprint, peerFp),
+                                sasCode = "",
                                 kind = PendingKind.FileOffer(transferId, files, totalBytes),
                             )
                         )
@@ -753,11 +820,6 @@ class DroplineEngine(
                             DroplineProtocol.writeEnvelope(sock.outputStream, DroplineProtocol.ack(false, "SHA-256 mismatch"))
                             return
                         }
-                        val copiedAtMs = msg.optLong("copied_at_ms", 0L)
-                        if (copiedAtMs > 0L && (System.currentTimeMillis() - copiedAtMs) > 120_000L) {
-                            DroplineProtocol.writeEnvelope(sock.outputStream, DroplineProtocol.ack(true))
-                            return
-                        }
                         if (lastRemoteClipHash.equals(gotSha, ignoreCase = true)) {
                             DroplineProtocol.writeEnvelope(sock.outputStream, DroplineProtocol.ack(true))
                             return
@@ -802,6 +864,19 @@ class DroplineEngine(
             } catch (_: Exception) {
             }
         }
+    }
+
+    private fun pairResponse(accepted: Boolean, reason: String?) = advertisedIps().let { ips ->
+        DroplineProtocol.pairResponse(
+            accepted = accepted,
+            name = _config.value.deviceName,
+            os = OsKind.ANDROID,
+            port = listeningPort,
+            lanIp = ips.lanIp,
+            tailscaleIp = ips.tailscaleIp,
+            magicDns = null,
+            reason = reason,
+        )
     }
 
     private suspend fun awaitApproval(req: PendingRequest): Boolean {

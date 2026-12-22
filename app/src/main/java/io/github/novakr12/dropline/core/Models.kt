@@ -10,6 +10,8 @@ object DroplineConstants {
     const val MDNS_SERVICE_TYPE = "_dropline._tcp."
     const val PROTOCOL_VERSION = 1
     const val MAX_ENVELOPE_BYTES = 64 * 1024
+
+    const val MAX_TRUSTED_ENVELOPE_BYTES = 4 * 1024 * 1024
     const val CHUNK_SIZE = 256 * 1024
     const val MAX_CLIPBOARD_BYTES = 16 * 1024 * 1024
 }
@@ -153,6 +155,8 @@ data class ActivityItem(
 
 sealed class PendingKind {
     data object Pair : PendingKind()
+
+    data object ConfirmPair : PendingKind()
     data class FileOffer(
         val transferId: String,
         val files: List<FileMeta>,

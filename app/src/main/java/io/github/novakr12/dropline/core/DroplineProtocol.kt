@@ -12,7 +12,7 @@ import java.security.MessageDigest
 object DroplineProtocol {
     fun writeEnvelope(out: OutputStream, env: JSONObject) {
         val payload = env.toString().toByteArray(StandardCharsets.UTF_8)
-        require(payload.isNotEmpty() && payload.size <= DroplineConstants.MAX_ENVELOPE_BYTES) {
+        require(payload.isNotEmpty() && payload.size <= DroplineConstants.MAX_TRUSTED_ENVELOPE_BYTES) {
             "Envelope size out of range: ${payload.size}"
         }
         val frame = ByteArray(4 + payload.size)
@@ -26,10 +26,10 @@ object DroplineProtocol {
         out.flush()
     }
 
-    fun readEnvelope(input: InputStream): JSONObject {
+    fun readEnvelope(input: InputStream, maxBytes: Int = DroplineConstants.MAX_ENVELOPE_BYTES): JSONObject {
         val dis = DataInputStream(input)
         val len = dis.readInt()
-        require(len in 1..DroplineConstants.MAX_ENVELOPE_BYTES) {
+        require(len in 1..maxBytes) {
             "Invalid envelope length: $len"
         }
         val buf = ByteArray(len)
@@ -64,14 +64,21 @@ object DroplineProtocol {
         lanIp: String?,
         tailscaleIp: String?,
         magicDns: String?,
+        commitment: String,
     ): JSONObject = JSONObject().apply {
         put("type", "pair_request")
+        put("commitment", commitment)
         put("name", name)
         put("os", os.wire)
         put("port", port)
         put("lan_ip", lanIp ?: JSONObject.NULL)
         put("tailscale_ip", tailscaleIp ?: JSONObject.NULL)
         put("magic_dns", magicDns ?: JSONObject.NULL)
+    }
+
+    fun pairNonce(nonce: String): JSONObject = JSONObject().apply {
+        put("type", "pair_nonce")
+        put("nonce", nonce)
     }
 
     fun pairResponse(
@@ -141,13 +148,11 @@ object DroplineProtocol {
         kind: String,
         size: Long,
         sha256: String,
-        copiedAtMs: Long = System.currentTimeMillis(),
     ): JSONObject = JSONObject().apply {
         put("type", "clipboard_push")
         put("kind", kind)
         put("size", size)
         put("sha256", sha256)
-        put("copied_at_ms", copiedAtMs)
     }
 
     fun openUrl(url: String): JSONObject = JSONObject().apply {

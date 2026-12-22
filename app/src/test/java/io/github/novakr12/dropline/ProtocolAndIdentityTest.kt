@@ -37,27 +37,18 @@ import java.io.FileOutputStream
 import java.io.OutputStream
 import java.nio.charset.StandardCharsets
 import java.nio.file.Files
-import java.security.MessageDigest
 
 class ProtocolAndIdentityTest {
 
     @Test
-    fun sasCodeMatchesRustAlgorithmAndIsSymmetric() {
-        val a = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
-        val b = "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210"
-        val c1 = DeviceIdentity.sasCode(a, b)
-        val c2 = DeviceIdentity.sasCode(b, a)
-        assertEquals(c1, c2)
-        assertEquals(7, c1.length)
-        assertEquals(' ', c1[3])
-
-        val digest = MessageDigest.getInstance("SHA-256").digest("$a:$b".toByteArray(StandardCharsets.UTF_8))
-        val raw = ((digest[0].toLong() and 0xff) shl 24) or
-            ((digest[1].toLong() and 0xff) shl 16) or
-            ((digest[2].toLong() and 0xff) shl 8) or
-            (digest[3].toLong() and 0xff)
-        val expected = String.format("%03d %03d", (raw % 1_000_000L) / 1000L, raw % 1000L)
-        assertEquals(expected, c1)
+    fun sasAndCommitmentMatchRust() {
+        val (a, b) = "a".repeat(64) to "b".repeat(64)
+        val (na, nb) = "1".repeat(64) to "2".repeat(64)
+        assertEquals("334 547", DeviceIdentity.sasCode(a, b, na, nb))
+        assertEquals(
+            "2e386a4fd99039961e24df2dd4bf98bea01efcc121adc156b2294ce31088d074",
+            DeviceIdentity.pairCommitment(a, b, na),
+        )
     }
 
     @Test
@@ -170,6 +161,7 @@ class ProtocolAndIdentityTest {
         val dlB = File(dirB, "downloads").apply { mkdirs() }
 
         val noteReceived = CompletableDeferred<String>()
+        val clipReceived = CompletableDeferred<String>()
         val callbacksB = object : DroplineCallbacks {
             override fun createReceivedFile(transferId: String, index: Int, relPath: String): ReceivedFileHandle {
                 val part = File(dlB, ".$transferId-$index.part")
@@ -191,7 +183,9 @@ class ProtocolAndIdentityTest {
                 }
             }
 
-            override fun onClipboardText(peerName: String, text: String) {}
+            override fun onClipboardText(peerName: String, text: String) {
+                clipReceived.complete(text)
+            }
             override fun onOpenUrl(peerName: String, url: String) {}
             override fun onNote(peerName: String, text: String) {
                 noteReceived.complete(text)
@@ -231,9 +225,17 @@ class ProtocolAndIdentityTest {
                 nodeB.respondRequest(req.id, true)
             }
 
+            val confirmJob = launch {
+                val req = nodeA.pending.first { it.isNotEmpty() }.first()
+                assertTrue(req.kind is PendingKind.ConfirmPair)
+                assertEquals(sasBDeferred.await(), req.sasCode)
+                nodeA.respondRequest(req.id, true)
+            }
+
             val (paired, sasA) = nodeA.pairTarget("127.0.0.1:${nodeB.listeningPort}")
             val sasB = withTimeout(5_000L) { sasBDeferred.await() }
             acceptJob.join()
+            confirmJob.join()
             assertEquals(sasA, sasB)
             assertEquals(nodeB.identity.fingerprint, paired.fingerprint)
 
@@ -251,6 +253,27 @@ class ProtocolAndIdentityTest {
             assertEquals(2, saved.size)
             assertArrayEquals(textBytes, File(saved[0]).readBytes())
             assertArrayEquals(binBytes, File(saved[1]).readBytes())
+
+            val broken = OutgoingFile("x.txt") { throw IllegalStateException("cannot read") }
+            assertTrue(runCatching { nodeA.sendFiles(nodeB.identity.fingerprint, listOf(broken)) }.isFailure)
+            assertTrue(nodeA.transfer.value!!.finished)
+            assertEquals("cannot read", nodeA.transfer.value!!.error)
+
+            val many = List(1000) { i -> OutgoingFile("many-$i.txt") { ByteArrayInputStream("$i".toByteArray()) } }
+            assertEquals(1000, nodeA.sendFiles(nodeB.identity.fingerprint, many).size)
+
+            val clip = "late clock".toByteArray(StandardCharsets.UTF_8)
+            val epTrusted = listOf(PeerEndpoint("127.0.0.1", nodeB.listeningPort, LinkKind.DIRECT))
+            DroplineTls.connectToEndpoints(epTrusted, DroplineTls.createSslContext(nodeA.identity)).first.use {
+                DroplineProtocol.writeEnvelope(
+                    it.outputStream,
+                    DroplineProtocol.clipboardPush("text", clip.size.toLong(), sha256Hex(clip)).put("copied_at_ms", 1L),
+                )
+                it.outputStream.write(clip)
+                it.outputStream.flush()
+                assertTrue(DroplineProtocol.readEnvelope(it.inputStream).optBoolean("ok"))
+            }
+            assertEquals("late clock", withTimeout(5_000L) { clipReceived.await() })
 
             // Send note A -> B.
             nodeA.sendNote(nodeB.identity.fingerprint, "hello from android")

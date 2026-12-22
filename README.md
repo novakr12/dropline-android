@@ -1,6 +1,6 @@
 # Dropline Android
 
-Native Android companion app for [Dropline](https://github.com/novakr12/dropline). Shares files, clipboard text, links, and notes with your desktop over LAN and Tailscale using mutual-TLS 1.3.
+Native Android companion app for [Dropline](https://github.com/novakr12/dropline). Shares files, clipboard text, links, and notes with your desktop over LAN and Tailscale using mutual TLS (1.3, or 1.2 on Android 9 and older).
 
 ## Features
 

@@ -15,7 +15,6 @@ import java.net.URLEncoder
 import java.nio.charset.StandardCharsets
 import java.security.KeyPairGenerator
 import java.security.KeyStore
-import java.security.MessageDigest
 import java.security.SecureRandom
 import java.security.cert.X509Certificate
 import java.security.spec.ECGenParameterSpec
@@ -92,21 +91,26 @@ class DeviceIdentity(
             return DeviceIdentity(cert, ks, STORE_PASSWORD)
         }
 
-        /** Deterministic symmetric 6-digit Short Authentication String matching Rust core. */
-        fun sasCode(fpA: String, fpB: String): String {
-            val a = fpA.trim().lowercase(Locale.ROOT)
-            val b = fpB.trim().lowercase(Locale.ROOT)
-            val (lo, hi) = if (a <= b) a to b else b to a
-            val digest = MessageDigest.getInstance("SHA-256")
-            digest.update(lo.toByteArray(StandardCharsets.UTF_8))
-            digest.update(":".toByteArray(StandardCharsets.UTF_8))
-            digest.update(hi.toByteArray(StandardCharsets.UTF_8))
-            val d = digest.digest()
-            val unsigned = ((d[0].toLong() and 0xff) shl 24) or
-                ((d[1].toLong() and 0xff) shl 16) or
-                ((d[2].toLong() and 0xff) shl 8) or
-                (d[3].toLong() and 0xff)
-            val code = unsigned % 1_000_000L
+        fun randomNonce(): String = bytesToHex(ByteArray(32).also { SecureRandom().nextBytes(it) })
+
+        fun pairCommitment(initiatorFp: String, responderFp: String, initiatorNonce: String): String =
+            sha256Hex(
+                "dropline-pair-commit-v2:$initiatorFp:$responderFp:$initiatorNonce"
+                    .toByteArray(StandardCharsets.UTF_8),
+            )
+
+        /** 6-digit Short Authentication String both users compare while pairing. Matches the Rust core. */
+        fun sasCode(
+            initiatorFp: String,
+            responderFp: String,
+            initiatorNonce: String,
+            responderNonce: String,
+        ): String {
+            val digest = sha256Hex(
+                "dropline-sas-v2:$initiatorFp:$responderFp:$initiatorNonce:$responderNonce"
+                    .toByteArray(StandardCharsets.UTF_8),
+            )
+            val code = digest.take(8).toLong(16) % 1_000_000L
             return String.format(Locale.US, "%03d %03d", code / 1000L, code % 1000L)
         }
     }

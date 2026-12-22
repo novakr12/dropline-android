@@ -18,6 +18,7 @@ import android.widget.ProgressBar
 import android.widget.TextView
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.appcompat.app.AlertDialog
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.content.ContextCompat
 import androidx.core.view.ViewCompat
@@ -30,6 +31,7 @@ import androidx.recyclerview.widget.RecyclerView
 import io.github.novakr12.dropline.core.DiscoveredPeer
 import io.github.novakr12.dropline.core.DroplineConstants
 import io.github.novakr12.dropline.core.OutgoingFile
+import io.github.novakr12.dropline.core.PairingInfo
 import io.github.novakr12.dropline.core.PendingKind
 import io.github.novakr12.dropline.core.TransferDirection
 import io.github.novakr12.dropline.core.detectNetworkIps
@@ -301,7 +303,7 @@ class MainActivity : AppCompatActivity() {
         updateNetworkUi()
         updateLocalPairCard()
         selectTab(currentTab)
-        handleIncomingDeepLink(intent)
+        if (savedInstanceState == null) handleIncomingDeepLink(intent)
         refreshNetwork()
     }
 
@@ -325,9 +327,21 @@ class MainActivity : AppCompatActivity() {
 
     private fun handleIncomingDeepLink(intent: Intent?) {
         val data = intent?.data?.toString() ?: return
-        if (data.startsWith("dropline://pair?")) {
-            pairWith(data)
+        if (!data.startsWith("dropline://pair?")) return
+        val info = runCatching { PairingInfo.fromUri(data) }.getOrElse {
+            showToast("Invalid pairing link", true)
+            return
         }
+        AlertDialog.Builder(this)
+            .setTitle("Pair with ${info.name.take(60)}?")
+            .setMessage(
+                "A link wants to pair this phone with a device at ${info.endpoints().first().host} " +
+                    "(${shortFingerprint(info.fingerprint)}). Paired devices can send files and links and " +
+                    "change your clipboard. Only continue if you opened this link yourself."
+            )
+            .setPositiveButton("Pair") { _, _ -> pairWith(data) }
+            .setNegativeButton("Cancel", null)
+            .show()
     }
 
     private fun observeEngine() {
@@ -361,6 +375,7 @@ class MainActivity : AppCompatActivity() {
                             pendingTitle.text = req.peerName
                             pendingDetail.text = when (val k = req.kind) {
                                 PendingKind.Pair -> "Pair request · SAS ${req.sasCode}"
+                                PendingKind.ConfirmPair -> "Accept only if the other device shows SAS ${req.sasCode}"
                                 is PendingKind.FileOffer -> {
                                     val label = if (k.files.size == 1) k.files[0].relPath else "${k.files.size} files"
                                     "$label (${formatBytes(k.totalBytes)})"
