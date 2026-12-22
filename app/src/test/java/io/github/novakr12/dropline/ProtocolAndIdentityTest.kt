@@ -24,6 +24,8 @@ import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
+import org.json.JSONArray
+import org.json.JSONObject
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -49,6 +51,63 @@ class ProtocolAndIdentityTest {
             "2e386a4fd99039961e24df2dd4bf98bea01efcc121adc156b2294ce31088d074",
             DeviceIdentity.pairCommitment(a, b, na),
         )
+    }
+
+    @Test
+    fun messagesMatchTheSamplesSharedWithDesktop() {
+        val text = checkNotNull(javaClass.getResource("/protocol-samples.json")).readText()
+        val samples = JSONArray(text).let { all -> List(all.length()) { all.getJSONObject(it) } }
+        for (sample in samples) {
+            val message = rebuild(sample)
+            if (message == null) {
+                assertTrue(sample.getString("type") in setOf("ping", "pong"))
+            } else {
+                assertEquals(plain(sample), plain(message))
+            }
+        }
+    }
+
+    private fun plain(value: Any?): Any? = when (value) {
+        is JSONObject -> value.keys().asSequence().associateWith { plain(value.get(it)) }
+        is JSONArray -> List(value.length()) { plain(value.get(it)) }
+        is Number -> value.toLong()
+        JSONObject.NULL -> null
+        else -> value
+    }
+
+    private fun rebuild(m: JSONObject): JSONObject? {
+        fun text(key: String) = DroplineProtocol.optNonEmpty(m, key)
+        fun os() = OsKind.parse(m.getString("os"))
+        val p = DroplineProtocol
+        return when (m.getString("type")) {
+            "hello" -> p.hello(
+                m.getString("device_id"), m.getString("name"), os(), m.getInt("port"),
+                text("lan_ip"), text("tailscale_ip"), text("magic_dns"),
+            )
+            "pair_request" -> p.pairRequest(
+                m.getString("name"), os(), m.getInt("port"),
+                text("lan_ip"), text("tailscale_ip"), text("magic_dns"), m.getString("commitment"),
+            )
+            "pair_nonce" -> p.pairNonce(m.getString("nonce"))
+            "pair_response" -> p.pairResponse(
+                m.getBoolean("accepted"), m.getString("name"), os(), m.getInt("port"),
+                text("lan_ip"), text("tailscale_ip"), text("magic_dns"), text("reason"),
+            )
+            "file_offer" -> p.fileOffer(
+                m.getString("transfer_id"), p.parseFileList(m.getJSONArray("files")), m.getLong("total_bytes"),
+            )
+            "file_accept" -> p.fileAccept(m.getString("transfer_id"), m.getBoolean("accepted"), text("reason"))
+            "file_complete" -> p.fileComplete(
+                m.getString("transfer_id"), m.getBoolean("ok"),
+                m.getJSONArray("saved_paths").let { paths -> List(paths.length()) { paths.getString(it) } },
+                text("reason"),
+            )
+            "clipboard_push" -> p.clipboardPush(m.getString("kind"), m.getLong("size"), m.getString("sha256"))
+            "open_url" -> p.openUrl(m.getString("url"))
+            "note_push" -> p.notePush(m.getString("text"))
+            "ack" -> p.ack(m.getBoolean("ok"), text("reason"))
+            else -> null
+        }
     }
 
     @Test
@@ -163,8 +222,8 @@ class ProtocolAndIdentityTest {
         val noteReceived = CompletableDeferred<String>()
         val clipReceived = CompletableDeferred<String>()
         val callbacksB = object : DroplineCallbacks {
-            override fun createReceivedFile(transferId: String, index: Int, relPath: String): ReceivedFileHandle {
-                val part = File(dlB, ".$transferId-$index.part")
+            override fun createReceivedFile(receiveId: Long, index: Int, relPath: String): ReceivedFileHandle {
+                val part = File(dlB, ".$receiveId-$index.part")
                 val target = File(dlB, relPath)
                 return object : ReceivedFileHandle {
                     override val output: OutputStream = FileOutputStream(part)
@@ -196,7 +255,7 @@ class ProtocolAndIdentityTest {
         }
 
         val noopCallbacks = object : DroplineCallbacks {
-            override fun createReceivedFile(transferId: String, index: Int, relPath: String): ReceivedFileHandle {
+            override fun createReceivedFile(receiveId: Long, index: Int, relPath: String): ReceivedFileHandle {
                 throw UnsupportedOperationException()
             }
 

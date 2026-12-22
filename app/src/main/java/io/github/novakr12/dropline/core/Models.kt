@@ -1,5 +1,6 @@
 package io.github.novakr12.dropline.core
 
+import java.io.File
 import java.net.Inet4Address
 import java.net.NetworkInterface
 import java.security.MessageDigest
@@ -225,6 +226,21 @@ fun formatBytes(bytes: Long): String {
         value >= 100.0 -> String.format(Locale.US, "%.0f %s", value, units[idx])
         else -> String.format(Locale.US, "%.1f %s", value, units[idx])
     }
+}
+
+private val PART_NAME = Regex("""\.\d+-\d+\.part""")
+
+fun removeAbandonedParts(dir: File) {
+    dir.listFiles { file -> file.isFile && PART_NAME.matches(file.name) }?.forEach { it.delete() }
+}
+
+fun reserveFile(dir: File, name: String): File {
+    val dot = name.lastIndexOf('.')
+    val stem = if (dot > 0) name.substring(0, dot) else name
+    val ext = if (dot > 0) name.substring(dot) else ""
+    return generateSequence(1) { it + 1 }
+        .map { n -> File(dir, if (n == 1) name else "$stem ($n)$ext") }
+        .first { it.createNewFile() }
 }
 
 fun sanitizeRelPath(raw: String): String? {

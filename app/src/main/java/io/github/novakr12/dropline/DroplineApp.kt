@@ -22,6 +22,8 @@ import io.github.novakr12.dropline.core.DroplineCallbacks
 import io.github.novakr12.dropline.core.DroplineEngine
 import io.github.novakr12.dropline.core.NsdDiscovery
 import io.github.novakr12.dropline.core.ReceivedFileHandle
+import io.github.novakr12.dropline.core.removeAbandonedParts
+import io.github.novakr12.dropline.core.reserveFile
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -52,6 +54,7 @@ class DroplineApp : Application(), DroplineCallbacks {
         )
         nsd = NsdDiscovery(this, engine)
         appScope.launch {
+            removeAbandonedParts(legacyDownloadDir())
             engine.start()
             nsd.start()
         }
@@ -85,7 +88,12 @@ class DroplineApp : Application(), DroplineCallbacks {
         mgr.createNotificationChannel(events)
     }
 
-    override fun createReceivedFile(transferId: String, index: Int, relPath: String): ReceivedFileHandle {
+    private fun legacyDownloadDir() = File(
+        Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS),
+        "Dropline",
+    )
+
+    override fun createReceivedFile(receiveId: Long, index: Int, relPath: String): ReceivedFileHandle {
         val baseName = File(relPath).name.ifBlank { "file-$index" }
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             val resolver = contentResolver
@@ -114,41 +122,28 @@ class DroplineApp : Application(), DroplineCallbacks {
                 }
             }
         } else {
-            val dir = File(
-                Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS),
-                "Dropline",
-            )
+            val dir = legacyDownloadDir()
             dir.mkdirs()
-            val part = File(dir, ".$transferId-$index.part")
-            val target = uniqueFile(dir, baseName)
+            val part = File(dir, ".$receiveId-$index.part")
+            val out = FileOutputStream(part)
             return object : ReceivedFileHandle {
-                override val output: OutputStream = FileOutputStream(part)
-                override val location: String = target.absolutePath
+                override val output: OutputStream = out
+                private var target: File? = null
+                override val location: String get() = target?.absolutePath.orEmpty()
                 override fun commit() {
-                    if (!part.renameTo(target)) {
-                        part.copyTo(target, overwrite = true)
+                    val reserved = reserveFile(dir, baseName).also { target = it }
+                    if (!part.renameTo(reserved)) {
+                        part.copyTo(reserved, overwrite = true)
                         part.delete()
                     }
                 }
 
                 override fun abort() {
                     part.delete()
+                    target?.delete()
                 }
             }
         }
-    }
-
-    private fun uniqueFile(dir: File, name: String): File {
-        val candidate = File(dir, name)
-        if (!candidate.exists()) return candidate
-        val dot = name.lastIndexOf('.')
-        val stem = if (dot > 0) name.substring(0, dot) else name
-        val ext = if (dot > 0) name.substring(dot) else ""
-        for (i in 2..9999) {
-            val next = File(dir, "$stem ($i)$ext")
-            if (!next.exists()) return next
-        }
-        return File(dir, "$stem-${System.currentTimeMillis()}$ext")
     }
 
     override fun onClipboardText(peerName: String, text: String) {

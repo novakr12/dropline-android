@@ -34,6 +34,7 @@ class PeerStorage(private val dir: File) {
                 receiveInBackground = obj.optBoolean("receive_in_background", true),
             )
         } catch (_: Exception) {
+            backUpDamaged(configFile)
             AppConfig(deviceName = defaultName)
         }
     }
@@ -71,8 +72,13 @@ class PeerStorage(private val dir: File) {
             }
             out
         } catch (_: Exception) {
+            backUpDamaged(peersFile)
             emptyList()
         }
+    }
+
+    private fun backUpDamaged(file: File) {
+        file.renameTo(File(dir, "${file.name}.corrupt.${System.currentTimeMillis()}"))
     }
 
     fun savePeers(peers: List<TrustedPeer>) {

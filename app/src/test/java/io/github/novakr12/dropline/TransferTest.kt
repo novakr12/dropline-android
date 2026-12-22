@@ -1,0 +1,225 @@
+package io.github.novakr12.dropline
+
+import io.github.novakr12.dropline.core.DroplineCallbacks
+import io.github.novakr12.dropline.core.DroplineEngine
+import io.github.novakr12.dropline.core.DroplineProtocol
+import io.github.novakr12.dropline.core.DroplineTls
+import io.github.novakr12.dropline.core.FileMeta
+import io.github.novakr12.dropline.core.LinkKind
+import io.github.novakr12.dropline.core.OutgoingFile
+import io.github.novakr12.dropline.core.PeerEndpoint
+import io.github.novakr12.dropline.core.PeerStorage
+import io.github.novakr12.dropline.core.ReceivedFileHandle
+import io.github.novakr12.dropline.core.removeAbandonedParts
+import io.github.novakr12.dropline.core.reserveFile
+import io.github.novakr12.dropline.core.sha256Hex
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeout
+import org.junit.After
+import org.junit.Assert.assertArrayEquals
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertTrue
+import org.junit.Test
+import java.io.ByteArrayInputStream
+import java.io.ByteArrayOutputStream
+import java.io.File
+import java.io.FileOutputStream
+import java.io.IOException
+import java.io.OutputStream
+import java.nio.file.Files
+import javax.net.ssl.SSLSocket
+
+class TransferTest {
+    private val root = Files.createTempDirectory("dropline-transfer").toFile()
+    private val downloads = File(root, "downloads").apply { mkdirs() }
+    private val sender = engine("sender") { throw UnsupportedOperationException() }
+    private var openOutput: (File) -> OutputStream = { FileOutputStream(it) }
+    private val receiver = engine("receiver") { openOutput(it) }
+
+    private fun engine(name: String, port: Int = 0, open: (File) -> OutputStream) = DroplineEngine(
+        File(root, name).apply { mkdirs() },
+        name,
+        object : DroplineCallbacks {
+            override fun createReceivedFile(receiveId: Long, index: Int, relPath: String): ReceivedFileHandle {
+                val part = File(downloads, ".$receiveId-$index.part")
+                return object : ReceivedFileHandle {
+                    override val output = open(part)
+                    override val location = File(downloads, relPath).absolutePath
+                    override fun commit() {
+                        check(part.renameTo(File(location)))
+                    }
+
+                    override fun abort() {
+                        part.delete()
+                    }
+                }
+            }
+
+            override fun onClipboardText(peerName: String, text: String) = Unit
+            override fun onOpenUrl(peerName: String, url: String) = Unit
+            override fun onNote(peerName: String, text: String) = Unit
+            override fun onFileReceived(peerName: String, summary: String, location: String?) = Unit
+            override fun onPaired(peerName: String) = Unit
+        },
+        bindHost = "127.0.0.1",
+        portOverride = port,
+    )
+
+    @After
+    fun cleanUp() {
+        sender.stop()
+        receiver.stop()
+        root.deleteRecursively()
+    }
+
+    private suspend fun CoroutineScope.pair() {
+        sender.start()
+        receiver.start()
+        val approvals = listOf(sender, receiver).map { node ->
+            launch { node.respondRequest(node.pending.first { it.isNotEmpty() }.first().id, true) }
+        }
+        sender.pairTarget("127.0.0.1:${receiver.listeningPort}")
+        approvals.forEach { it.join() }
+    }
+
+    private fun offer(transferId: String, name: String, bytes: ByteArray): SSLSocket {
+        val endpoint = listOf(PeerEndpoint("127.0.0.1", receiver.listeningPort, LinkKind.DIRECT))
+        val socket = DroplineTls.connectToEndpoints(endpoint, DroplineTls.createSslContext(sender.identity)).first
+        val meta = FileMeta(name, bytes.size.toLong(), sha256Hex(bytes))
+        DroplineProtocol.writeEnvelope(socket.outputStream, DroplineProtocol.fileOffer(transferId, listOf(meta), meta.size))
+        assertTrue(DroplineProtocol.readEnvelope(socket.inputStream).getBoolean("accepted"))
+        return socket
+    }
+
+    private suspend fun receiverError(): String = withTimeout(10_000L) {
+        val result = receiver.transfer.first { it?.finished == true }
+        requireNotNull(result?.error)
+    }
+
+    @Test
+    fun cutConnectionIsReportedAndLeavesNothingBehind() = runBlocking {
+        pair()
+        val bytes = ByteArray(1024 * 1024) { (it % 251).toByte() }
+        offer("cut", "movie.mkv", bytes).use {
+            it.outputStream.write(bytes, 0, bytes.size / 2)
+            it.outputStream.flush()
+        }
+
+        assertNotNull(receiverError())
+        assertEquals(emptyList<String>(), downloads.list()!!.toList())
+    }
+
+    @Test
+    fun transfersWithTheSameIdDoNotShareATemporaryFile() = runBlocking {
+        pair()
+        val contents = listOf(ByteArray(600_000) { (it % 251).toByte() }, ByteArray(600_000) { 7 })
+        val sockets = contents.mapIndexed { i, bytes ->
+            offer("same", "clip-$i.mp4", bytes).also { it.outputStream.write(bytes, 0, 300_000) }
+        }
+
+        for ((socket, bytes) in sockets.zip(contents)) {
+            socket.use {
+                it.outputStream.write(bytes, 300_000, 300_000)
+                val done = DroplineProtocol.readEnvelope(it.inputStream)
+                assertTrue(done.toString(), done.getBoolean("ok"))
+                assertArrayEquals(bytes, File(done.getJSONArray("saved_paths").getString(0)).readBytes())
+            }
+        }
+    }
+
+    @Test
+    fun senderIsToldWhyTheReceiverCouldNotSave() = runBlocking {
+        for (failure in listOf("createFile", "write")) {
+            openOutput = { file ->
+                if (failure == "createFile") throw IOException("No space left ($failure)")
+                object : OutputStream() {
+                    private val real = FileOutputStream(file)
+                    override fun write(b: Int) = throw IOException("No space left ($failure)")
+                    override fun write(b: ByteArray, off: Int, len: Int) = throw IOException("No space left ($failure)")
+                    override fun close() = real.close()
+                }
+            }
+            if (receiver.listeningPort == 0 || sender.trustedPeersSnapshot().isEmpty()) pair()
+            receiver.clearTransfer()
+            val large = OutgoingFile("large.bin") { ByteArrayInputStream(ByteArray(32 * 1024 * 1024)) }
+
+            val error = runCatching { sender.sendFiles(receiver.identity.fingerprint, listOf(large)) }.exceptionOrNull()
+
+            assertEquals("No space left ($failure)", error?.message)
+            assertEquals("No space left ($failure)", receiverError())
+            assertEquals(emptyList<String>(), downloads.list()!!.toList())
+        }
+    }
+
+    @Test
+    fun simultaneousFilesWithTheSameNameGetTheirOwnNames() {
+        val names = List(3) { reserveFile(downloads, "photo.jpg").name } + reserveFile(downloads, ".hidden").name
+
+        assertEquals(listOf("photo.jpg", "photo (2).jpg", "photo (3).jpg", ".hidden"), names)
+    }
+
+    @Test
+    fun onlyLeftoverPartsAreRemovedAtStartup() {
+        for (name in listOf(".12-0.part", "movie.part", ".notes.part", "photo.jpg")) File(downloads, name).writeText("x")
+
+        removeAbandonedParts(downloads)
+
+        assertEquals(setOf("movie.part", ".notes.part", "photo.jpg"), downloads.list()!!.toSet())
+    }
+
+    @Test
+    fun unpairingADeviceCutsOffItsAccess() = runBlocking {
+        pair()
+        receiver.unpair(sender.identity.fingerprint)
+
+        assertTrue(runCatching { sender.sendNote(receiver.identity.fingerprint, "still there?") }.isFailure)
+        assertTrue(receiver.trustedPeersSnapshot().isEmpty())
+    }
+
+    @Test
+    fun strangerAtAPairedAddressReceivesNothing() = runBlocking {
+        pair()
+        val stored = sender.trustedPeersSnapshot().single()
+        val port = receiver.listeningPort
+        receiver.stop()
+        val stranger = engine("stranger", port) { FileOutputStream(it) }
+        stranger.start()
+        try {
+            val file = OutgoingFile("secret.txt") { ByteArrayInputStream("secret".toByteArray()) }
+            val error = runCatching { sender.sendFiles(stored.fingerprint, listOf(file)) }.exceptionOrNull()
+
+            assertEquals("Peer fingerprint mismatch", error?.message)
+            assertEquals(emptyList<String>(), downloads.list()!!.toList())
+        } finally {
+            stranger.stop()
+        }
+    }
+
+    @Test
+    fun damagedSettingsAndPeersAreBackedUpBeforeBeingReplaced() {
+        val dir = File(root, "damaged").apply { mkdirs() }
+        for (name in listOf("peers.json", "config.json")) File(dir, name).writeText("{ damaged")
+        val storage = PeerStorage(dir)
+
+        storage.savePeers(storage.loadPeers())
+        storage.saveConfig(storage.loadConfig("Phone"))
+
+        val backups = dir.listFiles()!!.filter { ".corrupt." in it.name }
+        assertEquals(2, backups.size)
+        assertTrue(backups.all { it.readText() == "{ damaged" })
+    }
+
+    @Test
+    fun fileThatGrowsWhileSendingStaysWithinItsAnnouncedSize() {
+        val wire = ByteArrayOutputStream()
+        val before = "line 1\n".toByteArray()
+
+        DroplineProtocol.sendStream(wire, ByteArrayInputStream(before + "line 2\n".toByteArray()), before.size.toLong()) {}
+
+        assertArrayEquals(before, wire.toByteArray())
+    }
+}

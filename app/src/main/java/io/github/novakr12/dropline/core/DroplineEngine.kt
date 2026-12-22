@@ -45,7 +45,7 @@ interface ReceivedFileHandle {
 }
 
 interface DroplineCallbacks {
-    fun createReceivedFile(transferId: String, index: Int, relPath: String): ReceivedFileHandle
+    fun createReceivedFile(receiveId: Long, index: Int, relPath: String): ReceivedFileHandle
     fun onClipboardText(peerName: String, text: String)
     fun onOpenUrl(peerName: String, url: String)
     fun onNote(peerName: String, text: String)
@@ -477,7 +477,7 @@ class DroplineEngine(
         }
     }
 
-    private fun sendFilesInner(
+    private suspend fun sendFilesInner(
         peerFp: String,
         files: List<OutgoingFile>,
         transferId: String,
@@ -523,36 +523,27 @@ class DroplineEngine(
                 throw IllegalStateException(DroplineProtocol.optNonEmpty(accept, "reason") ?: "Transfer declined")
             }
 
-            var bytesDone = 0L
-            for ((idx, f) in files.withIndex()) {
-                val meta = metas[idx]
-                var localDone = 0L
-                var lastEmit = 0L
-                f.openInput().use { input ->
-                    DroplineProtocol.sendStream(it.outputStream, input, meta.size) { chunk ->
-                        localDone += chunk
-                        val now = System.currentTimeMillis()
-                        if (now - lastEmit >= 80 || bytesDone + localDone == totalBytes) {
-                            _transfer.value = TransferProgress(
-                                transferId = transferId,
-                                peerName = peerName,
-                                direction = TransferDirection.SEND,
-                                currentFile = meta.relPath,
-                                filesDone = idx,
-                                filesTotal = files.size,
-                                bytesDone = bytesDone + localDone,
-                                bytesTotal = totalBytes,
-                                finished = false,
-                            )
-                            lastEmit = now
-                        }
+            val complete = coroutineScope {
+                it.soTimeout = 0
+                val reply = async {
+                    runCatching {
+                        DroplineProtocol.readEnvelope(it.inputStream, DroplineConstants.MAX_TRUSTED_ENVELOPE_BYTES)
                     }
                 }
-                bytesDone += meta.size
+                try {
+                    val sendError = runCatching {
+                        sendFileContents(it, files, metas, transferId, peerName) { reply.isCompleted }
+                    }.exceptionOrNull()
+                    val patience = if (sendError == null) CONFIRM_TIMEOUT_MS else FAILURE_REASON_TIMEOUT_MS
+                    val answer = withTimeoutOrNull(patience) { reply.await() }
+                    answer?.getOrNull()
+                        ?: throw sendError
+                            ?: answer?.exceptionOrNull()
+                            ?: SocketTimeoutException("Timed out waiting for transfer confirmation")
+                } finally {
+                    it.close()
+                }
             }
-
-            val complete =
-                DroplineProtocol.readEnvelope(it.inputStream, DroplineConstants.MAX_TRUSTED_ENVELOPE_BYTES)
             if (complete.optString("type") != "file_complete" || !complete.optBoolean("ok", false)) {
                 throw IllegalStateException(DroplineProtocol.optNonEmpty(complete, "reason") ?: "Transfer failed on peer")
             }
@@ -565,11 +556,50 @@ class DroplineEngine(
             }
             _transfer.value = TransferProgress(
                 transferId, peerName, TransferDirection.SEND, "", files.size, files.size,
-                bytesDone, totalBytes, finished = true,
+                totalBytes, totalBytes, finished = true,
             )
             val summary = if (files.size == 1) metas[0].relPath else "${files.size} files"
             emitActivity(peerName, ActivityKind.FILE_SENT, summary, "${formatBytes(totalBytes)} via ${link.label}")
             saved
+        }
+    }
+
+    private fun sendFileContents(
+        sock: SSLSocket,
+        files: List<OutgoingFile>,
+        metas: List<FileMeta>,
+        transferId: String,
+        peerName: String,
+        stopped: () -> Boolean,
+    ) {
+        val totalBytes = metas.sumOf { it.size }
+        var bytesDone = 0L
+        for ((idx, f) in files.withIndex()) {
+            val meta = metas[idx]
+            var localDone = 0L
+            var lastEmit = 0L
+            f.openInput().use { input ->
+                DroplineProtocol.sendStream(sock.outputStream, input, meta.size) { chunk ->
+                    check(!stopped()) { "Peer stopped receiving" }
+                    localDone += chunk
+                    val now = System.currentTimeMillis()
+                    if (now - lastEmit >= 80 || bytesDone + localDone == totalBytes) {
+                        _transfer.value = TransferProgress(
+                            transferId = transferId,
+                            peerName = peerName,
+                            direction = TransferDirection.SEND,
+                            currentFile = meta.relPath,
+                            filesDone = idx,
+                            filesTotal = files.size,
+                            bytesDone = bytesDone + localDone,
+                            bytesTotal = totalBytes,
+                            finished = false,
+                        )
+                        lastEmit = now
+                    }
+                }
+            }
+            bytesDone += meta.size
         }
     }
 
@@ -744,21 +774,16 @@ class DroplineEngine(
                         )
                         if (!accepted) return
 
+                        val receiveId = nextId.getAndIncrement()
                         val saved = mutableListOf<String>()
                         var bytesDone = 0L
                         for ((idx, meta) in files.withIndex()) {
-                            val safeRel = sanitizeRelPath(meta.relPath)
-                                ?: run {
-                                    DroplineProtocol.writeEnvelope(
-                                        sock.outputStream,
-                                        DroplineProtocol.fileComplete(transferId, false, emptyList(), "unsafe path"),
-                                    )
-                                    return
-                                }
-                            val handle = callbacks.createReceivedFile(transferId, idx, safeRel)
+                            var handle: ReceivedFileHandle? = null
                             var localDone = 0L
                             var lastEmit = 0L
                             try {
+                                val safeRel = requireNotNull(sanitizeRelPath(meta.relPath)) { "unsafe path" }
+                                handle = callbacks.createReceivedFile(receiveId, idx, safeRel)
                                 handle.output.use { out ->
                                     DroplineProtocol.recvStream(sock.inputStream, meta, out) { chunk ->
                                         localDone += chunk
@@ -777,17 +802,18 @@ class DroplineEngine(
                                 saved.add(handle.location)
                                 bytesDone += meta.size
                             } catch (e: Exception) {
-                                handle.abort()
+                                handle?.abort()
                                 val err = e.message ?: "receive error"
+                                _transfer.value = TransferProgress(
+                                    transferId, peerName, TransferDirection.RECEIVE,
+                                    meta.relPath, idx, files.size, bytesDone, totalBytes,
+                                    finished = true, error = err,
+                                )
                                 DroplineProtocol.writeEnvelope(
                                     sock.outputStream,
                                     DroplineProtocol.fileComplete(transferId, false, emptyList(), err),
                                 )
-                                _transfer.value = TransferProgress(
-                                    transferId, peerName, TransferDirection.RECEIVE,
-                                    safeRel, idx, files.size, bytesDone, totalBytes,
-                                    finished = true, error = err,
-                                )
+                                discardIncoming(sock)
                                 return
                             }
                         }
@@ -864,6 +890,13 @@ class DroplineEngine(
             } catch (_: Exception) {
             }
         }
+    }
+
+    private fun discardIncoming(sock: SSLSocket) {
+        val deadline = System.nanoTime() + DISCARD_TIMEOUT_MS * 1_000_000L
+        val buf = ByteArray(DroplineConstants.CHUNK_SIZE)
+        sock.soTimeout = DISCARD_TIMEOUT_MS
+        while (System.nanoTime() < deadline && sock.inputStream.read(buf) >= 0) Unit
     }
 
     private fun pairResponse(accepted: Boolean, reason: String?) = advertisedIps().let { ips ->
@@ -979,5 +1012,8 @@ class DroplineEngine(
     companion object {
         private const val MAX_INBOUND_CONNECTIONS = 16
         private const val PEER_STALE_MS = 90_000L
+        private const val CONFIRM_TIMEOUT_MS = 65_000L
+        private const val FAILURE_REASON_TIMEOUT_MS = 2_000L
+        private const val DISCARD_TIMEOUT_MS = 5_000
     }
 }

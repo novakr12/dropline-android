@@ -212,8 +212,8 @@ object DroplineProtocol {
     ) {
         val buf = ByteArray(DroplineConstants.CHUNK_SIZE)
         var sent = 0L
-        while (true) {
-            val n = input.read(buf)
+        while (sent < expectedSize) {
+            val n = input.read(buf, 0, minOf(expectedSize - sent, buf.size.toLong()).toInt())
             if (n <= 0) break
             out.write(buf, 0, n)
             sent += n
