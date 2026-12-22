@@ -63,6 +63,7 @@ class PeerStorage(private val dir: File) {
                         os = OsKind.parse(o.optString("os")),
                         fingerprint = o.getString("fingerprint"),
                         lanIp = DroplineProtocol.optNonEmpty(o, "lan_ip"),
+                        directIp = DroplineProtocol.optNonEmpty(o, "direct_ip"),
                         tailscaleIp = DroplineProtocol.optNonEmpty(o, "tailscale_ip"),
                         magicDns = DroplineProtocol.optNonEmpty(o, "magic_dns"),
                         port = o.optInt("port", DroplineConstants.DEFAULT_PORT),
@@ -91,6 +92,7 @@ class PeerStorage(private val dir: File) {
                     put("os", p.os.wire)
                     put("fingerprint", p.fingerprint)
                     put("lan_ip", p.lanIp ?: JSONObject.NULL)
+                    put("direct_ip", p.directIp ?: JSONObject.NULL)
                     put("tailscale_ip", p.tailscaleIp ?: JSONObject.NULL)
                     put("magic_dns", p.magicDns ?: JSONObject.NULL)
                     put("port", p.port)

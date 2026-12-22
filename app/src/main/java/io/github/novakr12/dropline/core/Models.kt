@@ -61,15 +61,22 @@ data class TrustedPeer(
     val os: OsKind,
     val fingerprint: String,
     val lanIp: String?,
+    val directIp: String? = null,
     val tailscaleIp: String?,
     val magicDns: String?,
     val port: Int,
     val pairedAtMs: Long,
 ) {
+    fun rememberAddress(ip: String?): TrustedPeer =
+        if (ip.isNullOrBlank() || ip in listOf(lanIp, directIp, tailscaleIp)) this else copy(directIp = ip)
+
     fun endpoints(): List<PeerEndpoint> {
         val out = mutableListOf<PeerEndpoint>()
         if (!lanIp.isNullOrBlank()) {
             out.add(PeerEndpoint(lanIp, port, LinkKind.LAN))
+        }
+        if (!directIp.isNullOrBlank()) {
+            out.add(PeerEndpoint(directIp, port, LinkKind.DIRECT))
         }
         if (!tailscaleIp.isNullOrBlank()) {
             out.add(PeerEndpoint(tailscaleIp, port, LinkKind.TAILSCALE))

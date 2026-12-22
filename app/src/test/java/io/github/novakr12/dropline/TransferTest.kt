@@ -6,6 +6,7 @@ import io.github.novakr12.dropline.core.DroplineProtocol
 import io.github.novakr12.dropline.core.DroplineTls
 import io.github.novakr12.dropline.core.FileMeta
 import io.github.novakr12.dropline.core.LinkKind
+import io.github.novakr12.dropline.core.NetworkIps
 import io.github.novakr12.dropline.core.OutgoingFile
 import io.github.novakr12.dropline.core.PeerEndpoint
 import io.github.novakr12.dropline.core.PeerStorage
@@ -40,7 +41,7 @@ class TransferTest {
     private var openOutput: (File) -> OutputStream = { FileOutputStream(it) }
     private val receiver = engine("receiver") { openOutput(it) }
 
-    private fun engine(name: String, port: Int = 0, open: (File) -> OutputStream) = DroplineEngine(
+    private fun engine(name: String, port: Int = 0, host: String = "127.0.0.1", open: (File) -> OutputStream) = DroplineEngine(
         File(root, name).apply { mkdirs() },
         name,
         object : DroplineCallbacks {
@@ -65,8 +66,9 @@ class TransferTest {
             override fun onFileReceived(peerName: String, summary: String, location: String?) = Unit
             override fun onPaired(peerName: String) = Unit
         },
-        bindHost = "127.0.0.1",
+        bindHost = host,
         portOverride = port,
+        networkIpProvider = { NetworkIps(lanIp = "192.0.2.1", tailscaleIp = null) },
     )
 
     @After
@@ -178,6 +180,31 @@ class TransferTest {
 
         assertTrue(runCatching { sender.sendNote(receiver.identity.fingerprint, "still there?") }.isFailure)
         assertTrue(receiver.trustedPeersSnapshot().isEmpty())
+    }
+
+    @Test
+    fun addressThatWorkedIsKeptWhenTheHomeAddressIsUnreachable() = runBlocking {
+        val phone = engine("vpn-phone", host = "127.0.0.2") { FileOutputStream(it) }
+        val desktop = engine("vpn-desktop", host = "127.0.0.2") { FileOutputStream(it) }
+        try {
+            phone.start()
+            desktop.start()
+            val approvals = listOf(phone, desktop).map { node ->
+                launch { node.respondRequest(node.pending.first { it.isNotEmpty() }.first().id, true) }
+            }
+            phone.pairTarget("127.0.0.2:${desktop.listeningPort}")
+            approvals.forEach { it.join() }
+
+            val restarted = engine("vpn-phone") { FileOutputStream(it) }
+            restarted.sendNote(desktop.identity.fingerprint, "over the VPN")
+            restarted.probeTrustedPeers()
+            assertTrue(restarted.peers.value.single().online)
+            val saved = PeerStorage(File(root, "vpn-desktop")).loadPeers().single()
+            assertEquals(listOf("192.0.2.1", "127.0.0.1"), saved.endpoints().map { it.host })
+        } finally {
+            phone.stop()
+            desktop.stop()
+        }
     }
 
     @Test

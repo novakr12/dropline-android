@@ -293,13 +293,13 @@ class DroplineEngine(
     }
 
     suspend fun probeTrustedPeers() = withContext(Dispatchers.IO) {
-        val snapshot = trustedPeersSnapshot()
+        val snapshot = _peers.value.filter { it.paired }
         if (snapshot.isEmpty()) return@withContext
         coroutineScope {
             snapshot.map { tp ->
                 async {
                     var reached = false
-                    for (ep in tp.endpoints()) {
+                    for (ep in tp.endpoints) {
                         try {
                             val (sock, link, fp) = DroplineTls.connectToEndpoints(listOf(ep), sslContext)
                             sock.use {
@@ -340,14 +340,7 @@ class DroplineEngine(
 
     private fun connectVerified(peerFp: String): Triple<String, SSLSocket, LinkKind> {
         val (peerName, endpoints) = resolveEndpoints(peerFp)
-        val (sock, link, actualFp) = DroplineTls.connectToEndpoints(endpoints, sslContext)
-        if (!actualFp.equals(peerFp, ignoreCase = true)) {
-            try {
-                sock.close()
-            } catch (_: Exception) {
-            }
-            throw IllegalStateException("Peer fingerprint mismatch")
-        }
+        val (sock, link, _) = DroplineTls.connectToEndpoints(endpoints, sslContext, peerFp)
         return Triple(peerName, sock, link)
     }
 
@@ -379,11 +372,8 @@ class DroplineEngine(
                     sasCode = null,
                 )
 
-                val (sock, link, peerFp) = DroplineTls.connectToEndpoints(endpoints, sslContext)
+                val (sock, link, peerFp) = DroplineTls.connectToEndpoints(endpoints, sslContext, expectedFp)
                 sock.use {
-                    if (expectedFp != null && !peerFp.equals(expectedFp, ignoreCase = true)) {
-                        throw IllegalStateException("Peer certificate fingerprint does not match pairing URI")
-                    }
                     val alreadyTrusted = synchronized(lock) {
                         trustedByFp.containsKey(peerFp.lowercase(Locale.ROOT))
                     }
@@ -451,7 +441,7 @@ class DroplineEngine(
                         magicDns = DroplineProtocol.optNonEmpty(resp, "magic_dns"),
                         port = resp.optInt("port", DroplineConstants.DEFAULT_PORT),
                         pairedAtMs = System.currentTimeMillis(),
-                    )
+                    ).rememberAddress(it.inetAddress?.hostAddress)
                     saveTrustedPeer(trusted)
                     emitActivity(peerName, ActivityKind.PAIRED, "Paired via ${link.label}", "SAS $code")
                     callbacks.onPaired(peerName)
@@ -693,6 +683,11 @@ class DroplineEngine(
                             fingerprint = peerFp,
                             endpoint = PeerEndpoint(remoteHost, msg.optInt("port", DroplineConstants.DEFAULT_PORT), kind),
                         )
+                        synchronized(lock) {
+                            val current = trustedByFp[peerFp.lowercase(Locale.ROOT)]
+                            val updated = current?.rememberAddress(remoteHost.takeIf { it != tsIp })
+                            if (updated != null && updated != current) saveTrustedPeer(updated)
+                        }
                     }
                     "pair_request" -> {
                         val name = msg.optString("name", remoteHost.ifBlank { "Device" })
@@ -743,7 +738,7 @@ class DroplineEngine(
                                     magicDns = dns,
                                     port = port,
                                     pairedAtMs = System.currentTimeMillis(),
-                                )
+                                ).rememberAddress(remoteHost)
                             )
                             emitActivity(name, ActivityKind.PAIRED, "Paired", "SAS $code")
                             callbacks.onPaired(name)
@@ -929,6 +924,7 @@ class DroplineEngine(
             trustedByFp[key] = if (prev != null) {
                 peer.copy(
                     lanIp = peer.lanIp ?: prev.lanIp,
+                    directIp = peer.directIp ?: prev.directIp,
                     tailscaleIp = peer.tailscaleIp ?: prev.tailscaleIp,
                     magicDns = peer.magicDns ?: prev.magicDns,
                 )

@@ -7,6 +7,7 @@ Native Android companion app for [Dropline](https://github.com/novakr12/dropline
 - Scan the desktop pairing QR code (`dropline://pair?...`) or paste a URI / `host:port`
 - Android Share Sheet target (`Share → Dropline`) for files, links, and notes
 - Automatic LAN discovery (NSD `_dropline._tcp.`) with Tailscale fallback
+- Works over other VPNs such as WireGuard: pair once using the desktop's VPN address and Dropline remembers it
 - Background receiver foreground service saving files to `Downloads/Dropline`
 - Monochrome dark UI matching Dropline desktop
 

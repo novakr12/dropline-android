@@ -50,6 +50,7 @@ object DroplineTls {
     fun connectToEndpoints(
         endpoints: List<PeerEndpoint>,
         sslContext: SSLContext,
+        expectedFp: String? = null,
     ): Triple<SSLSocket, LinkKind, String> {
         require(endpoints.isNotEmpty()) { "No reachable endpoints for peer" }
         val sorted = endpoints.sortedBy { it.kind.priority }
@@ -69,6 +70,7 @@ object DroplineTls {
                 socket.startHandshake()
                 socket.soTimeout = 30_000
                 val fp = peerFingerprint(socket)
+                check(expectedFp == null || fp.equals(expectedFp, ignoreCase = true)) { "Peer fingerprint mismatch" }
                 return Triple(socket, ep.kind, fp)
             } catch (e: Exception) {
                 lastError = e
