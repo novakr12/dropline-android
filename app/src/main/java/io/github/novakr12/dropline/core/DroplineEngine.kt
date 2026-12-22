@@ -18,6 +18,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
+import org.json.JSONObject
 import java.io.File
 import java.io.InputStream
 import java.io.OutputStream
@@ -664,253 +665,262 @@ class DroplineEngine(
                 sock.soTimeout = 5_000
                 sock.startHandshake()
                 sock.soTimeout = 15_000
-                val peerFp = DroplineTls.peerFingerprint(sock)
-                val remoteHost = (sock.remoteSocketAddress as? InetSocketAddress)?.address?.hostAddress ?: ""
-                val trusted = synchronized(lock) { trustedByFp[peerFp.lowercase(Locale.ROOT)] }
-                val msg = DroplineProtocol.readEnvelope(
-                    sock.inputStream,
-                    if (trusted != null) {
-                        DroplineConstants.MAX_TRUSTED_ENVELOPE_BYTES
-                    } else {
-                        DroplineConstants.MAX_ENVELOPE_BYTES
-                    },
-                )
-                sock.soTimeout = 30_000
-
-                when (msg.optString("type")) {
-                    "ping" -> {
-                        DroplineProtocol.writeEnvelope(sock.outputStream, org.json.JSONObject().put("type", "pong"))
-                    }
-                    "hello" -> {
-                        val ips = advertisedIps()
-                        val reply = DroplineProtocol.hello(
-                            deviceId = identity.deviceId,
-                            name = _config.value.deviceName,
-                            os = OsKind.ANDROID,
-                            port = listeningPort,
-                            lanIp = ips.lanIp,
-                            tailscaleIp = ips.tailscaleIp,
-                            magicDns = null,
-                        )
-                        DroplineProtocol.writeEnvelope(sock.outputStream, reply)
-                        val tsIp = DroplineProtocol.optNonEmpty(msg, "tailscale_ip")
-                        val kind = if (tsIp == remoteHost) LinkKind.TAILSCALE else LinkKind.LAN
-                        recordDiscoveredPeer(
-                            deviceId = msg.optString("device_id", peerFp.take(16)),
-                            name = msg.optString("name", remoteHost),
-                            os = OsKind.parse(msg.optString("os")),
-                            fingerprint = peerFp,
-                            endpoint = PeerEndpoint(remoteHost, msg.optInt("port", DroplineConstants.DEFAULT_PORT), kind),
-                        )
-                        synchronized(lock) {
-                            val current = trustedByFp[peerFp.lowercase(Locale.ROOT)]
-                            val updated = current?.rememberAddress(remoteHost.takeIf { it != tsIp })
-                            if (updated != null && updated != current) saveTrustedPeer(updated)
-                        }
-                    }
-                    "pair_request" -> {
-                        val name = msg.optString("name", remoteHost.ifBlank { "Device" })
-                        val os = OsKind.parse(msg.optString("os"))
-                        val port = msg.optInt("port", DroplineConstants.DEFAULT_PORT)
-                        val lanIp = DroplineProtocol.optNonEmpty(msg, "lan_ip") ?: remoteHost.takeIf { it.isNotBlank() }
-                        val tsIp = DroplineProtocol.optNonEmpty(msg, "tailscale_ip")
-                        val dns = DroplineProtocol.optNonEmpty(msg, "magic_dns")
-
-                        val commitment = DroplineProtocol.optNonEmpty(msg, "commitment")
-                        if (commitment == null) {
-                            DroplineProtocol.writeEnvelope(
-                                sock.outputStream,
-                                pairResponse(false, "update Dropline on this device to pair"),
-                            )
-                            return
-                        }
-                        val nonce = DeviceIdentity.randomNonce()
-                        DroplineProtocol.writeEnvelope(sock.outputStream, DroplineProtocol.pairNonce(nonce))
-                        val reveal = DroplineProtocol.readEnvelope(sock.inputStream)
-                        val peerNonce = reveal.optString("nonce")
-                        if (reveal.optString("type") != "pair_nonce" ||
-                            DeviceIdentity.pairCommitment(peerFp, identity.fingerprint, peerNonce) != commitment
-                        ) {
-                            return
-                        }
-                        val code = DeviceIdentity.sasCode(peerFp, identity.fingerprint, peerNonce, nonce)
-
-                        val accepted = trusted != null || awaitApproval(
-                            PendingRequest(
-                                id = nextId.getAndIncrement(),
-                                peerName = name,
-                                peerOs = os,
-                                peerFp = peerFp,
-                                sasCode = code,
-                                kind = PendingKind.Pair,
-                            )
-                        )
-                        if (accepted) {
-                            saveTrustedPeer(
-                                TrustedPeer(
-                                    deviceId = peerFp.take(16),
-                                    name = name,
-                                    os = os,
-                                    fingerprint = peerFp,
-                                    lanIp = lanIp,
-                                    tailscaleIp = tsIp,
-                                    magicDns = dns,
-                                    port = port,
-                                    pairedAtMs = System.currentTimeMillis(),
-                                ).rememberAddress(remoteHost)
-                            )
-                            emitActivity(name, ActivityKind.PAIRED, "Paired", "SAS $code")
-                            callbacks.onPaired(name)
-                        }
-                        DroplineProtocol.writeEnvelope(
-                            sock.outputStream,
-                            pairResponse(accepted, if (accepted) null else "pairing declined"),
-                        )
-                    }
-                    "file_offer" -> {
-                        val transferId = msg.optString("transfer_id")
-                        val files = DroplineProtocol.parseFileList(msg.getJSONArray("files"))
-                        val totalBytes = msg.optLong("total_bytes")
-                        val peerName = trusted?.name ?: remoteHost.ifBlank { "Device" }
-                        val accepted = (trusted != null && _config.value.autoAcceptPaired) || awaitApproval(
-                            PendingRequest(
-                                id = nextId.getAndIncrement(),
-                                peerName = peerName,
-                                peerOs = trusted?.os ?: OsKind.UNKNOWN,
-                                peerFp = peerFp,
-                                sasCode = "",
-                                kind = PendingKind.FileOffer(transferId, files, totalBytes),
-                            )
-                        )
-                        DroplineProtocol.writeEnvelope(
-                            sock.outputStream,
-                            DroplineProtocol.fileAccept(transferId, accepted, if (accepted) null else "declined"),
-                        )
-                        if (!accepted) return
-
-                        val receiveId = nextId.getAndIncrement()
-                        val saved = mutableListOf<String>()
-                        var bytesDone = 0L
-                        for ((idx, meta) in files.withIndex()) {
-                            var handle: ReceivedFileHandle? = null
-                            var localDone = 0L
-                            var lastEmit = 0L
-                            try {
-                                val safeRel = requireNotNull(sanitizeRelPath(meta.relPath)) { "unsafe path" }
-                                handle = callbacks.createReceivedFile(receiveId, idx, safeRel)
-                                handle.output.use { out ->
-                                    DroplineProtocol.recvStream(sock.inputStream, meta, out) { chunk ->
-                                        localDone += chunk
-                                        val now = System.currentTimeMillis()
-                                        if (now - lastEmit >= 80 || bytesDone + localDone == totalBytes) {
-                                            _transfer.value = TransferProgress(
-                                                transferId, peerName, TransferDirection.RECEIVE,
-                                                safeRel, idx, files.size, bytesDone + localDone, totalBytes,
-                                                finished = false,
-                                            )
-                                            lastEmit = now
-                                        }
-                                    }
-                                }
-                                handle.commit()
-                                saved.add(handle.location)
-                                bytesDone += meta.size
-                            } catch (e: Exception) {
-                                handle?.abort()
-                                val err = e.message ?: "receive error"
-                                _transfer.value = TransferProgress(
-                                    transferId, peerName, TransferDirection.RECEIVE,
-                                    meta.relPath, idx, files.size, bytesDone, totalBytes,
-                                    finished = true, error = err,
-                                )
-                                DroplineProtocol.writeEnvelope(
-                                    sock.outputStream,
-                                    DroplineProtocol.fileComplete(transferId, false, emptyList(), err),
-                                )
-                                discardIncoming(sock)
-                                return
-                            }
-                        }
-
-                        DroplineProtocol.writeEnvelope(
-                            sock.outputStream,
-                            DroplineProtocol.fileComplete(transferId, true, saved),
-                        )
-                        _transfer.value = TransferProgress(
-                            transferId, peerName, TransferDirection.RECEIVE,
-                            "", files.size, files.size, bytesDone, totalBytes, finished = true,
-                        )
-                        val summary = if (files.size == 1) files[0].relPath else "${files.size} files"
-                        emitActivity(peerName, ActivityKind.FILE_RECEIVED, summary, formatBytes(totalBytes), saved.firstOrNull())
-                        callbacks.onFileReceived(peerName, summary, saved.firstOrNull())
-                    }
-                    "clipboard_push" -> {
-                        if (trusted == null) {
-                            DroplineProtocol.writeEnvelope(sock.outputStream, DroplineProtocol.ack(false, "untrusted peer"))
-                            return
-                        }
-                        val size = msg.optLong("size", -1L)
-                        if (size < 0 || size > DroplineConstants.MAX_CLIPBOARD_BYTES) {
-                            DroplineProtocol.writeEnvelope(sock.outputStream, DroplineProtocol.ack(false, "invalid size"))
-                            return
-                        }
-                        val data = DroplineProtocol.readExact(sock.inputStream, size.toInt())
-                        val gotSha = sha256Hex(data)
-                        if (!gotSha.equals(msg.optString("sha256"), ignoreCase = true)) {
-                            DroplineProtocol.writeEnvelope(sock.outputStream, DroplineProtocol.ack(false, "SHA-256 mismatch"))
-                            return
-                        }
-                        if (lastRemoteClipHash.equals(gotSha, ignoreCase = true)) {
-                            DroplineProtocol.writeEnvelope(sock.outputStream, DroplineProtocol.ack(true))
-                            return
-                        }
-                        val kind = msg.optString("kind")
-                        if (kind == "text") {
-                            lastRemoteClipHash = gotSha
-                            val text = String(data, StandardCharsets.UTF_8)
-                            callbacks.onClipboardText(trusted.name, text)
-                            val preview = text.lineSequence().firstOrNull()?.trim()?.take(64).orEmpty()
-                            emitActivity(trusted.name, ActivityKind.CLIPBOARD_RECEIVED, preview, "synced")
-                            DroplineProtocol.writeEnvelope(sock.outputStream, DroplineProtocol.ack(true))
-                        } else {
-                            DroplineProtocol.writeEnvelope(sock.outputStream, DroplineProtocol.ack(false, "image clipboard not yet supported"))
-                        }
-                    }
-                    "open_url" -> {
-                        if (trusted == null) {
-                            DroplineProtocol.writeEnvelope(sock.outputStream, DroplineProtocol.ack(false, "untrusted peer"))
-                            return
-                        }
-                        val clean = validateOpenUrl(msg.optString("url"))
-                        if (clean == null) {
-                            DroplineProtocol.writeEnvelope(sock.outputStream, DroplineProtocol.ack(false, "invalid URL"))
-                            return
-                        }
-                        callbacks.onOpenUrl(trusted.name, clean)
-                        emitActivity(trusted.name, ActivityKind.URL_RECEIVED, clean, "link")
-                        DroplineProtocol.writeEnvelope(sock.outputStream, DroplineProtocol.ack(true))
-                    }
-                    "note_push" -> {
-                        if (trusted == null) {
-                            DroplineProtocol.writeEnvelope(sock.outputStream, DroplineProtocol.ack(false, "untrusted peer"))
-                            return
-                        }
-                        val clean = msg.optString("text").trim()
-                        callbacks.onNote(trusted.name, clean)
-                        emitActivity(trusted.name, ActivityKind.NOTE_RECEIVED, clean, "note")
-                        DroplineProtocol.writeEnvelope(sock.outputStream, DroplineProtocol.ack(true))
-                    }
-                }
+                Connection(sock).handle()
             } catch (_: Exception) {
             }
         }
     }
 
-    private fun discardIncoming(sock: SSLSocket) {
-        val deadline = System.nanoTime() + DISCARD_TIMEOUT_MS * 1_000_000L
-        val buf = ByteArray(DroplineConstants.CHUNK_SIZE)
-        sock.soTimeout = DISCARD_TIMEOUT_MS
-        while (System.nanoTime() < deadline && sock.inputStream.read(buf) >= 0) Unit
+    private inner class Connection(private val sock: SSLSocket) {
+        private val peerFp = DroplineTls.peerFingerprint(sock)
+        private val remoteHost = (sock.remoteSocketAddress as? InetSocketAddress)?.address?.hostAddress ?: ""
+        private val trusted = synchronized(lock) { trustedByFp[peerFp.lowercase(Locale.ROOT)] }
+
+        suspend fun handle() {
+            val msg = DroplineProtocol.readEnvelope(
+                sock.inputStream,
+                if (trusted != null) {
+                    DroplineConstants.MAX_TRUSTED_ENVELOPE_BYTES
+                } else {
+                    DroplineConstants.MAX_ENVELOPE_BYTES
+                },
+            )
+            sock.soTimeout = 30_000
+
+            when (msg.optString("type")) {
+                "ping" -> send(JSONObject().put("type", "pong"))
+                "hello" -> onHello(msg)
+                "pair_request" -> onPairRequest(msg)
+                "file_offer" -> onFileOffer(msg)
+                "clipboard_push" -> onClipboardPush(msg)
+                "open_url" -> onOpenUrl(msg)
+                "note_push" -> onNotePush(msg)
+            }
+        }
+
+        private fun send(message: JSONObject) = DroplineProtocol.writeEnvelope(sock.outputStream, message)
+
+        private fun ack(ok: Boolean, reason: String? = null) = send(DroplineProtocol.ack(ok, reason))
+
+        private fun trustedOrRefuse(): TrustedPeer? {
+            if (trusted == null) ack(false, "untrusted peer")
+            return trusted
+        }
+
+        private fun onHello(msg: JSONObject) {
+            val ips = advertisedIps()
+            val reply = DroplineProtocol.hello(
+                deviceId = identity.deviceId,
+                name = _config.value.deviceName,
+                os = OsKind.ANDROID,
+                port = listeningPort,
+                lanIp = ips.lanIp,
+                tailscaleIp = ips.tailscaleIp,
+                magicDns = null,
+            )
+            send(reply)
+            val tsIp = DroplineProtocol.optNonEmpty(msg, "tailscale_ip")
+            val kind = if (tsIp == remoteHost) LinkKind.TAILSCALE else LinkKind.LAN
+            recordDiscoveredPeer(
+                deviceId = msg.optString("device_id", peerFp.take(16)),
+                name = msg.optString("name", remoteHost),
+                os = OsKind.parse(msg.optString("os")),
+                fingerprint = peerFp,
+                endpoint = PeerEndpoint(remoteHost, msg.optInt("port", DroplineConstants.DEFAULT_PORT), kind),
+            )
+            synchronized(lock) {
+                val current = trustedByFp[peerFp.lowercase(Locale.ROOT)]
+                val updated = current?.rememberAddress(remoteHost.takeIf { it != tsIp })
+                if (updated != null && updated != current) saveTrustedPeer(updated)
+            }
+        }
+
+        private suspend fun onPairRequest(msg: JSONObject) {
+            val name = msg.optString("name", remoteHost.ifBlank { "Device" })
+            val os = OsKind.parse(msg.optString("os"))
+            val port = msg.optInt("port", DroplineConstants.DEFAULT_PORT)
+            val lanIp = DroplineProtocol.optNonEmpty(msg, "lan_ip") ?: remoteHost.takeIf { it.isNotBlank() }
+            val tsIp = DroplineProtocol.optNonEmpty(msg, "tailscale_ip")
+            val dns = DroplineProtocol.optNonEmpty(msg, "magic_dns")
+
+            val commitment = DroplineProtocol.optNonEmpty(msg, "commitment")
+            if (commitment == null) {
+                send(pairResponse(false, "update Dropline on this device to pair"))
+                return
+            }
+            val nonce = DeviceIdentity.randomNonce()
+            send(DroplineProtocol.pairNonce(nonce))
+            val reveal = DroplineProtocol.readEnvelope(sock.inputStream)
+            val peerNonce = reveal.optString("nonce")
+            if (reveal.optString("type") != "pair_nonce" ||
+                DeviceIdentity.pairCommitment(peerFp, identity.fingerprint, peerNonce) != commitment
+            ) {
+                return
+            }
+            val code = DeviceIdentity.sasCode(peerFp, identity.fingerprint, peerNonce, nonce)
+
+            val accepted = trusted != null || awaitApproval(
+                PendingRequest(
+                    id = nextId.getAndIncrement(),
+                    peerName = name,
+                    peerOs = os,
+                    peerFp = peerFp,
+                    sasCode = code,
+                    kind = PendingKind.Pair,
+                )
+            )
+            if (accepted) {
+                saveTrustedPeer(
+                    TrustedPeer(
+                        deviceId = peerFp.take(16),
+                        name = name,
+                        os = os,
+                        fingerprint = peerFp,
+                        lanIp = lanIp,
+                        tailscaleIp = tsIp,
+                        magicDns = dns,
+                        port = port,
+                        pairedAtMs = System.currentTimeMillis(),
+                    ).rememberAddress(remoteHost)
+                )
+                emitActivity(name, ActivityKind.PAIRED, "Paired", "SAS $code")
+                callbacks.onPaired(name)
+            }
+            send(pairResponse(accepted, if (accepted) null else "pairing declined"))
+        }
+
+        private suspend fun onFileOffer(msg: JSONObject) {
+            val transferId = msg.optString("transfer_id")
+            val files = DroplineProtocol.parseFileList(msg.getJSONArray("files"))
+            val totalBytes = msg.optLong("total_bytes")
+            val peerName = trusted?.name ?: remoteHost.ifBlank { "Device" }
+            val accepted = (trusted != null && _config.value.autoAcceptPaired) || awaitApproval(
+                PendingRequest(
+                    id = nextId.getAndIncrement(),
+                    peerName = peerName,
+                    peerOs = trusted?.os ?: OsKind.UNKNOWN,
+                    peerFp = peerFp,
+                    sasCode = "",
+                    kind = PendingKind.FileOffer(transferId, files, totalBytes),
+                )
+            )
+            send(DroplineProtocol.fileAccept(transferId, accepted, if (accepted) null else "declined"))
+            if (!accepted) return
+
+            val progress = TransferProgress(
+                transferId, peerName, TransferDirection.RECEIVE,
+                "", 0, files.size, 0L, totalBytes, finished = false,
+            )
+            val saved = receiveFiles(files, progress) ?: return
+            send(DroplineProtocol.fileComplete(transferId, true, saved))
+            _transfer.value = progress.copy(
+                filesDone = files.size,
+                bytesDone = files.sumOf { it.size },
+                finished = true,
+            )
+            val summary = if (files.size == 1) files[0].relPath else "${files.size} files"
+            emitActivity(peerName, ActivityKind.FILE_RECEIVED, summary, formatBytes(totalBytes), saved.firstOrNull())
+            callbacks.onFileReceived(peerName, summary, saved.firstOrNull())
+        }
+
+        private fun receiveFiles(files: List<FileMeta>, progress: TransferProgress): List<String>? {
+            val receiveId = nextId.getAndIncrement()
+            val saved = mutableListOf<String>()
+            var bytesDone = 0L
+            for ((idx, meta) in files.withIndex()) {
+                var handle: ReceivedFileHandle? = null
+                var received = bytesDone
+                var lastEmit = 0L
+                try {
+                    val safeRel = requireNotNull(sanitizeRelPath(meta.relPath)) { "unsafe path" }
+                    handle = callbacks.createReceivedFile(receiveId, idx, safeRel)
+                    handle.output.use { out ->
+                        DroplineProtocol.recvStream(sock.inputStream, meta, out) { chunk ->
+                            received += chunk
+                            val now = System.currentTimeMillis()
+                            if (now - lastEmit >= 80 || received == progress.bytesTotal) {
+                                _transfer.value = progress.copy(currentFile = safeRel, filesDone = idx, bytesDone = received)
+                                lastEmit = now
+                            }
+                        }
+                    }
+                    handle.commit()
+                    saved.add(handle.location)
+                    bytesDone += meta.size
+                } catch (e: Exception) {
+                    handle?.abort()
+                    val reason = e.message ?: "receive error"
+                    _transfer.value = progress.copy(
+                        currentFile = meta.relPath,
+                        filesDone = idx,
+                        bytesDone = bytesDone,
+                        finished = true,
+                        error = reason,
+                    )
+                    send(DroplineProtocol.fileComplete(progress.transferId, false, emptyList(), reason))
+                    discardIncoming()
+                    return null
+                }
+            }
+            return saved
+        }
+
+        private fun discardIncoming() {
+            val deadline = System.nanoTime() + DISCARD_TIMEOUT_MS * 1_000_000L
+            val buf = ByteArray(DroplineConstants.CHUNK_SIZE)
+            sock.soTimeout = DISCARD_TIMEOUT_MS
+            while (System.nanoTime() < deadline && sock.inputStream.read(buf) >= 0) Unit
+        }
+
+        private fun onClipboardPush(msg: JSONObject) {
+            val peer = trustedOrRefuse() ?: return
+            val size = msg.optLong("size", -1L)
+            if (size < 0 || size > DroplineConstants.MAX_CLIPBOARD_BYTES) {
+                ack(false, "invalid size")
+                return
+            }
+            val data = DroplineProtocol.readExact(sock.inputStream, size.toInt())
+            val gotSha = sha256Hex(data)
+            if (!gotSha.equals(msg.optString("sha256"), ignoreCase = true)) {
+                ack(false, "SHA-256 mismatch")
+                return
+            }
+            if (lastRemoteClipHash.equals(gotSha, ignoreCase = true)) {
+                ack(true)
+                return
+            }
+            val kind = msg.optString("kind")
+            if (kind == "text") {
+                lastRemoteClipHash = gotSha
+                val text = String(data, StandardCharsets.UTF_8)
+                callbacks.onClipboardText(peer.name, text)
+                val preview = text.lineSequence().firstOrNull()?.trim()?.take(64).orEmpty()
+                emitActivity(peer.name, ActivityKind.CLIPBOARD_RECEIVED, preview, "synced")
+                ack(true)
+            } else {
+                ack(false, "image clipboard not yet supported")
+            }
+        }
+
+        private fun onOpenUrl(msg: JSONObject) {
+            val peer = trustedOrRefuse() ?: return
+            val clean = validateOpenUrl(msg.optString("url"))
+            if (clean == null) {
+                ack(false, "invalid URL")
+                return
+            }
+            callbacks.onOpenUrl(peer.name, clean)
+            emitActivity(peer.name, ActivityKind.URL_RECEIVED, clean, "link")
+            ack(true)
+        }
+
+        private fun onNotePush(msg: JSONObject) {
+            val peer = trustedOrRefuse() ?: return
+            val clean = msg.optString("text").trim()
+            callbacks.onNote(peer.name, clean)
+            emitActivity(peer.name, ActivityKind.NOTE_RECEIVED, clean, "note")
+            ack(true)
+        }
     }
 
     private fun pairResponse(accepted: Boolean, reason: String?) = advertisedIps().let { ips ->
