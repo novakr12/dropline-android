@@ -8,6 +8,7 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import java.io.File
+import java.io.FilterInputStream
 import java.io.IOException
 import java.io.InputStream
 import java.util.Locale
@@ -24,6 +25,14 @@ data class BackupState(
 )
 
 private class UnreadableFileException(cause: Exception) : IOException(cause)
+
+private class PhotoStream(input: InputStream) : FilterInputStream(input) {
+    override fun read(b: ByteArray, off: Int, len: Int): Int = try {
+        super.read(b, off, len)
+    } catch (e: IOException) {
+        throw UnreadableFileException(e)
+    }
+}
 
 class PhotoBackup(
     private val engine: DroplineEngine,
@@ -84,7 +93,7 @@ class PhotoBackup(
         val name = item.relPath.substringAfterLast('/')
         val file = OutgoingFile(item.relPath) {
             try {
-                item.open()
+                PhotoStream(item.open())
             } catch (e: Exception) {
                 throw UnreadableFileException(e)
             }

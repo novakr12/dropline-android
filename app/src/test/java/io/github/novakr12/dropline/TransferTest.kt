@@ -17,10 +17,13 @@ import io.github.novakr12.dropline.core.removeAbandonedParts
 import io.github.novakr12.dropline.core.reserveFile
 import io.github.novakr12.dropline.core.sha256Hex
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
+import org.json.JSONObject
 import org.junit.After
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
@@ -32,6 +35,7 @@ import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.FileOutputStream
 import java.io.IOException
+import java.io.InputStream
 import java.io.OutputStream
 import java.nio.file.Files
 import javax.net.ssl.SSLSocket
@@ -184,6 +188,50 @@ class TransferTest {
         assertTrue(receiver.trustedPeersSnapshot().isEmpty())
     }
 
+    private fun ask(from: DroplineEngine, message: JSONObject, body: ByteArray = ByteArray(0)): String {
+        val endpoint = listOf(PeerEndpoint("127.0.0.1", receiver.listeningPort, LinkKind.DIRECT))
+        return DroplineTls.connectToEndpoints(endpoint, DroplineTls.createSslContext(from.identity)).first.use {
+            DroplineProtocol.writeEnvelope(it.outputStream, message)
+            it.outputStream.write(body)
+            it.outputStream.flush()
+            val reply = DroplineProtocol.readEnvelope(it.inputStream)
+            DroplineProtocol.optNonEmpty(reply, "reason") ?: if (reply.optBoolean("ok")) "ok" else reply.getString("type")
+        }
+    }
+
+    @Test
+    fun everyMessageGetsItsOwnReply() = runBlocking {
+        pair()
+        val stranger = engine("stranger") { FileOutputStream(it) }
+        val text = "copied".toByteArray()
+        val clip = DroplineProtocol.clipboardPush("text", text.size.toLong(), sha256Hex(text))
+        val damaged = DroplineProtocol.clipboardPush("text", text.size.toLong(), sha256Hex(ByteArray(1)))
+        val image = DroplineProtocol.clipboardPush("image_png", text.size.toLong(), sha256Hex(text))
+        val link = DroplineProtocol.openUrl("https://example.com")
+        val note = DroplineProtocol.notePush("hi")
+
+        assertEquals("pong", ask(stranger, JSONObject().put("type", "ping")))
+        assertEquals("hello", ask(stranger, JSONObject().put("type", "hello")))
+        assertEquals("update Dropline on this device to pair", ask(stranger, JSONObject().put("type", "pair_request")))
+        for (message in listOf(clip, link, note)) assertEquals("untrusted peer", ask(stranger, message))
+        assertEquals("invalid size", ask(sender, DroplineProtocol.clipboardPush("text", -1L, "")))
+        assertEquals("SHA-256 mismatch", ask(sender, damaged, text))
+        assertEquals("image clipboard not yet supported", ask(sender, image, text))
+        assertEquals("invalid URL", ask(sender, DroplineProtocol.openUrl("file:///etc/passwd")))
+        repeat(2) { assertEquals("ok", ask(sender, clip, text)) }
+        assertEquals("ok", ask(sender, link))
+        assertEquals("ok", ask(sender, note))
+        assertEquals(
+            listOf("hi", "https://example.com", "copied"),
+            receiver.activity.value.take(3).map { it.summary },
+        )
+
+        val refusal = launch { receiver.respondRequest(receiver.pending.first { it.isNotEmpty() }.first().id, false) }
+        val offer = DroplineProtocol.fileOffer("id", listOf(FileMeta("a.txt", 1L, "")), 1L)
+        assertEquals("declined", withContext(Dispatchers.IO) { ask(stranger, offer) })
+        refusal.join()
+    }
+
     @Test
     fun addressThatWorkedIsKeptWhenTheHomeAddressIsUnreachable() = runBlocking {
         val phone = engine("vpn-phone", host = "127.0.0.2") { FileOutputStream(it) }
@@ -209,33 +257,42 @@ class TransferTest {
         }
     }
 
+    private fun failingInput() = object : InputStream() {
+        override fun read(): Int = throw IOException("gone")
+        override fun read(b: ByteArray, off: Int, len: Int): Int = throw IOException("gone")
+    }
+
     @Test
     fun backupContinuesWhereItStoppedAndSkipsUnreadablePhotos() = runBlocking {
         pair()
         val opened = mutableListOf<String>()
+        val brokenAfterHashing = BackupItem(key = "broken.jpg", relPath = "broken.jpg") {
+            opened += "broken.jpg"
+            if (opened.count { it == "broken.jpg" } == 1) "xx".byteInputStream() else failingInput()
+        }
         val items = listOf("a.jpg", "deleted.jpg", "b.jpg", "c.mp4").map { name ->
             BackupItem(key = name, relPath = name) {
                 opened += name
                 if (name == "deleted.jpg") throw IOException("gone")
                 ByteArrayInputStream(name.toByteArray())
             }
-        }
+        } + brokenAfterHashing
         val computer = receiver.identity.fingerprint
         val dir = File(root, "sender")
 
         var checks = 0
         val first = PhotoBackup(sender, dir).run(computer, { items }) { if (++checks > 3) "no Wi-Fi" else null }
-        assertEquals("2 of 4 backed up. Stopped: no Wi-Fi", first)
+        assertEquals("2 of 5 backed up. Stopped: no Wi-Fi", first)
 
         opened.clear()
         val second = PhotoBackup(sender, dir).run(computer, { items }) { null }
-        assertEquals("3 of 4 backed up. 1 could not be read.", second)
-        assertEquals(setOf("deleted.jpg", "c.mp4"), opened.toSet())
-        assertEquals(setOf("a.jpg", "b.jpg", "c.mp4"), downloads.list()!!.toSet())
+        assertEquals("3 of 5 backed up. 2 could not be read.", second)
+        assertEquals(setOf("deleted.jpg", "c.mp4", "broken.jpg"), opened.toSet())
+        assertEquals(setOf("a.jpg", "b.jpg", "c.mp4"), downloads.list { _, name -> !name.endsWith(".part") }!!.toSet())
 
         receiver.stop()
         val offline = PhotoBackup(sender, dir, retryDelayMs = 1L)
-        val third = offline.run(computer, { items.takeLast(1) + BackupItem("new", "new.jpg") { "x".byteInputStream() } }) { null }
+        val third = offline.run(computer, { items.filter { it.key == "c.mp4" } + BackupItem("new", "new.jpg") { "x".byteInputStream() } }) { null }
         assertEquals("1 of 2 backed up. Stopped: can't reach the computer", third)
         assertEquals(false, offline.state.value!!.running)
     }

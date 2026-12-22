@@ -10,6 +10,7 @@ import android.content.ContentValues
 import android.content.Context
 import android.content.Intent
 import android.net.ConnectivityManager
+import android.net.NetworkCapabilities
 import android.net.Uri
 import android.os.Build
 import android.os.Environment
@@ -82,7 +83,6 @@ class DroplineApp : Application(), DroplineCallbacks {
 
     fun startPhotoBackup(peerFp: String) {
         if (backupJob?.isActive == true) return
-        val network = getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
         val wakeLock = (getSystemService(Context.POWER_SERVICE) as PowerManager)
             .newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "dropline:photo-backup")
             .apply { setReferenceCounted(false) }
@@ -94,7 +94,7 @@ class DroplineApp : Application(), DroplineCallbacks {
                     findItems = { findCameraPhotos(engine.config.value.deviceName) },
                     blocked = {
                         wakeLock.acquire(WAKE_LOCK_MS)
-                        if (network.isActiveNetworkMetered) "connect to Wi-Fi to continue" else null
+                        if (isOnWifi()) null else "connect to Wi-Fi to continue"
                     },
                 )
                 postNotification("Photo backup", result)
@@ -103,6 +103,14 @@ class DroplineApp : Application(), DroplineCallbacks {
                 if (!engine.config.value.receiveInBackground) stopReceiverService()
             }
         }
+    }
+
+    private fun isOnWifi(): Boolean {
+        val manager = getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
+        val network = manager.getNetworkCapabilities(manager.activeNetwork) ?: return false
+        val local = network.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) ||
+            network.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET)
+        return local && !network.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR)
     }
 
     fun stopPhotoBackup() {
