@@ -304,7 +304,6 @@ class MainActivity : AppCompatActivity() {
         updateLocalPairCard()
         selectTab(currentTab)
         if (savedInstanceState == null) handleIncomingDeepLink(intent)
-        refreshNetwork()
     }
 
     override fun onStart() {
@@ -312,6 +311,7 @@ class MainActivity : AppCompatActivity() {
         if (engine.config.value.receiveInBackground) {
             app.startReceiverService()
         }
+        refreshNetwork()
     }
 
     override fun onSaveInstanceState(outState: Bundle) {

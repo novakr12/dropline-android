@@ -978,6 +978,6 @@ class DroplineEngine(
 
     companion object {
         private const val MAX_INBOUND_CONNECTIONS = 16
-        private const val PEER_STALE_MS = 30_000L
+        private const val PEER_STALE_MS = 90_000L
     }
 }

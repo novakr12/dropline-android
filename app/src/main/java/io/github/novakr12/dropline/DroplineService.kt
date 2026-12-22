@@ -53,7 +53,7 @@ class DroplineService : Service() {
             probeJob = scope.launch {
                 while (isActive) {
                     app.engine.probeTrustedPeers()
-                    delay(20_000L)
+                    delay(60_000L)
                 }
             }
         }
