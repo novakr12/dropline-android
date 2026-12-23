@@ -314,6 +314,19 @@ class TransferTest {
     }
 
     @Test
+    fun stoppedReceiverTakesNoConnections() {
+        val context = DroplineTls.createSslContext(sender.identity)
+        val taken = (1..300).count {
+            receiver.start()
+            val endpoint = PeerEndpoint("127.0.0.1", receiver.listeningPort, LinkKind.DIRECT)
+            Thread.sleep(3)
+            receiver.stop()
+            runCatching { DroplineTls.connectToEndpoints(listOf(endpoint), context).first.close() }.isSuccess
+        }
+        assertEquals(0, taken)
+    }
+
+    @Test
     fun strangerAtAPairedAddressReceivesNothing() = runBlocking {
         pair()
         val stored = sender.trustedPeersSnapshot().single()

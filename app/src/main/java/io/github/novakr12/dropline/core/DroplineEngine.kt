@@ -15,6 +15,7 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.withContext
@@ -134,7 +135,7 @@ class DroplineEngine(
             while (!server.isClosed) {
                 try {
                     val client = server.accept() as SSLSocket
-                    if (!connSemaphore.tryAcquire()) {
+                    if (!isActive || !connSemaphore.tryAcquire()) {
                         try {
                             client.close()
                         } catch (_: Exception) {
