@@ -31,7 +31,6 @@ import androidx.recyclerview.widget.RecyclerView
 import io.github.novakr12.dropline.core.DiscoveredPeer
 import io.github.novakr12.dropline.core.DroplineConstants
 import io.github.novakr12.dropline.core.OsKind
-import io.github.novakr12.dropline.core.OutgoingFile
 import io.github.novakr12.dropline.core.PairingInfo
 import io.github.novakr12.dropline.core.PendingKind
 import io.github.novakr12.dropline.core.TransferDirection
@@ -42,7 +41,7 @@ import io.github.novakr12.dropline.core.validateOpenUrl
 import io.github.novakr12.dropline.ui.ActivityAdapter
 import io.github.novakr12.dropline.ui.PeerAdapter
 import io.github.novakr12.dropline.ui.generateQrBitmap
-import io.github.novakr12.dropline.ui.resolveDisplayName
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -308,7 +307,7 @@ class MainActivity : AppCompatActivity() {
             )
             val nameChanged = engine.updateConfig(updated)
             if (nameChanged) app.nsd.restart()
-            if (updated.receiveInBackground) app.startReceiverService() else app.stopReceiverService()
+            if (updated.receiveInBackground) app.startReceiverService() else app.stopReceiverServiceIfUnused()
             updateLocalPairCard()
             headerSubtitle.text = updated.deviceName
         }
@@ -601,19 +600,13 @@ class MainActivity : AppCompatActivity() {
 
     private fun sendUris(uris: List<Uri>) {
         val fp = selectedFp ?: return
-        val outgoing = uris.map { uri ->
-            OutgoingFile(
-                name = resolveDisplayName(contentResolver, uri),
-                openInput = {
-                    contentResolver.openInputStream(uri)
-                        ?: throw IllegalStateException("Cannot read selected file")
-                },
-            )
-        }
         lifecycleScope.launch {
-            runCatching { engine.sendFiles(fp, outgoing) }
+            runCatching { app.sendUris(fp, uris) }
                 .onSuccess { showToast("Sent ${it.size} file(s)", false) }
-                .onFailure { showToast(it.message ?: "Send failed", true) }
+                .onFailure {
+                    if (it is CancellationException) throw it
+                    showToast(it.message ?: "Send failed", true)
+                }
         }
     }
 

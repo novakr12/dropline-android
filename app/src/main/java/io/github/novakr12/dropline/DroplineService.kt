@@ -48,6 +48,7 @@ class DroplineService : Service() {
             stopSelf()
             return START_NOT_STICKY
         }
+        app.onReceiverServiceRunning()
 
         if (probeJob?.isActive != true) {
             probeJob = scope.launch {

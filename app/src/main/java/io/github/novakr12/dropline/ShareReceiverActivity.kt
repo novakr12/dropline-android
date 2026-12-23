@@ -14,9 +14,9 @@ import androidx.lifecycle.lifecycleScope
 import androidx.recyclerview.widget.LinearLayoutManager
 import androidx.recyclerview.widget.RecyclerView
 import io.github.novakr12.dropline.core.DiscoveredPeer
-import io.github.novakr12.dropline.core.OutgoingFile
 import io.github.novakr12.dropline.core.validateOpenUrl
 import io.github.novakr12.dropline.ui.resolveDisplayName
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.launch
 
 class ShareReceiverActivity : AppCompatActivity() {
@@ -94,16 +94,7 @@ class ShareReceiverActivity : AppCompatActivity() {
             val result = runCatching {
                 when {
                     sharedUris.isNotEmpty() -> {
-                        val files = sharedUris.map { uri ->
-                            OutgoingFile(
-                                name = resolveDisplayName(contentResolver, uri),
-                                openInput = {
-                                    contentResolver.openInputStream(uri)
-                                        ?: throw IllegalStateException("Cannot read shared file")
-                                },
-                            )
-                        }
-                        engine.sendFiles(peer.fingerprint, files)
+                        (application as DroplineApp).sendUris(peer.fingerprint, sharedUris)
                         "Sent"
                     }
                     else -> {
@@ -119,6 +110,8 @@ class ShareReceiverActivity : AppCompatActivity() {
                     }
                 }
             }
+            val error = result.exceptionOrNull()
+            if (error is CancellationException) throw error
             progress.visibility = View.GONE
             result.onSuccess {
                 title.text = it

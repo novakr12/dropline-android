@@ -122,6 +122,22 @@ class TransferTest {
     }
 
     @Test
+    fun unreachableDeviceIsNoticedBeforeFilesAreRead() = runBlocking {
+        pair()
+        receiver.stop()
+        var opened = false
+        val file = OutgoingFile("movie.mkv") {
+            opened = true
+            ByteArrayInputStream(ByteArray(10))
+        }
+
+        val result = runCatching { sender.sendFiles(receiver.identity.fingerprint, listOf(file)) }
+
+        assertTrue(result.isFailure)
+        assertEquals(false, opened)
+    }
+
+    @Test
     fun transfersWithTheSameIdDoNotShareATemporaryFile() = runBlocking {
         pair()
         val contents = listOf(ByteArray(600_000) { (it % 251).toByte() }, ByteArray(600_000) { 7 })

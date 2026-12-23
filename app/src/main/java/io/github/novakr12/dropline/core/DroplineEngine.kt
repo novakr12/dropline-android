@@ -499,6 +499,8 @@ class DroplineEngine(
             )
         )
 
+        if (!backup) connectVerified(peerFp).second.close()
+
         val metas = mutableListOf<FileMeta>()
         var totalBytes = 0L
         for (f in files) {

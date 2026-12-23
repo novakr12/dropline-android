@@ -24,14 +24,18 @@ import androidx.core.content.ContextCompat
 import io.github.novakr12.dropline.core.DroplineCallbacks
 import io.github.novakr12.dropline.core.DroplineEngine
 import io.github.novakr12.dropline.core.NsdDiscovery
+import io.github.novakr12.dropline.core.OutgoingFile
 import io.github.novakr12.dropline.core.PhotoBackup
 import io.github.novakr12.dropline.core.ReceivedFileHandle
 import io.github.novakr12.dropline.core.removeAbandonedParts
 import io.github.novakr12.dropline.core.reserveFile
+import io.github.novakr12.dropline.ui.resolveDisplayName
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.async
 import kotlinx.coroutines.launch
 import java.io.File
 import java.io.FileOutputStream
@@ -50,6 +54,8 @@ class DroplineApp : Application(), DroplineCallbacks {
     private val appScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val mainHandler = Handler(Looper.getMainLooper())
     private val notifIds = AtomicInteger(100)
+    private var awakeJobs = 0
+    private var receiverServiceRunning = false
 
     override fun onCreate() {
         super.onCreate()
@@ -69,6 +75,7 @@ class DroplineApp : Application(), DroplineCallbacks {
         }
     }
 
+    @Synchronized
     fun startReceiverService() {
         val intent = Intent(this, DroplineService::class.java)
         try {
@@ -77,30 +84,90 @@ class DroplineApp : Application(), DroplineCallbacks {
         }
     }
 
-    fun stopReceiverService() {
+    @Synchronized
+    fun onReceiverServiceRunning() {
+        receiverServiceRunning = true
+        stopReceiverServiceIfUnused()
+    }
+
+    @Synchronized
+    fun stopReceiverServiceIfUnused() {
+        val needed = awakeJobs > 0 || engine.config.value.receiveInBackground
+        if (needed || !receiverServiceRunning) return
+        receiverServiceRunning = false
         stopService(Intent(this, DroplineService::class.java))
     }
 
     fun startPhotoBackup(peerFp: String) {
         if (backupJob?.isActive == true) return
-        val wakeLock = (getSystemService(Context.POWER_SERVICE) as PowerManager)
-            .newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "dropline:photo-backup")
-            .apply { setReferenceCounted(false) }
-        startReceiverService()
         backupJob = appScope.launch {
-            try {
+            keepAwake("dropline:photo-backup") { stayAwake ->
                 val result = photoBackup.run(
                     peerFp,
                     findItems = { findCameraPhotos(engine.config.value.deviceName) },
                     blocked = {
-                        wakeLock.acquire(WAKE_LOCK_MS)
+                        stayAwake()
                         if (isOnWifi()) null else "connect to Wi-Fi to continue"
                     },
                 )
                 postNotification("Photo backup", result)
+            }
+        }
+    }
+
+    suspend fun sendUris(peerFp: String, uris: List<Uri>): List<String> {
+        uris.forEach { uri ->
+            runCatching { grantUriPermission(packageName, uri, Intent.FLAG_GRANT_READ_URI_PERMISSION) }
+        }
+        val sending = appScope.async {
+            try {
+                keepAwake("dropline:send") { stayAwake ->
+                    val files = uris.map { uri ->
+                        OutgoingFile(resolveDisplayName(contentResolver, uri)) {
+                            stayAwake()
+                            contentResolver.openInputStream(uri)
+                                ?: throw IllegalStateException("Cannot read selected file")
+                        }
+                    }
+                    engine.sendFiles(peerFp, files)
+                }
             } finally {
-                wakeLock.release()
-                if (!engine.config.value.receiveInBackground) stopReceiverService()
+                uris.forEach { uri ->
+                    runCatching {
+                        revokeUriPermission(packageName, uri, Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                    }
+                }
+            }
+        }
+        try {
+            return sending.await()
+        } catch (e: CancellationException) {
+            appScope.launch {
+                val outcome = runCatching { sending.await() }
+                    .fold({ "Sent ${it.size} file(s)" }, { it.message ?: "Send failed" })
+                postNotification("Dropline", outcome)
+            }
+            throw e
+        }
+    }
+
+    private suspend fun <T> keepAwake(tag: String, work: suspend (stayAwake: () -> Unit) -> T): T {
+        val wakeLock = (getSystemService(Context.POWER_SERVICE) as PowerManager)
+            .newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, tag)
+            .apply { setReferenceCounted(false) }
+        val stayAwake = { wakeLock.acquire(WAKE_LOCK_MS) }
+        synchronized(this) {
+            awakeJobs++
+            startReceiverService()
+        }
+        stayAwake()
+        try {
+            return work(stayAwake)
+        } finally {
+            wakeLock.release()
+            synchronized(this) {
+                awakeJobs--
+                stopReceiverServiceIfUnused()
             }
         }
     }
