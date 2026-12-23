@@ -14,6 +14,7 @@ import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.withContext
@@ -208,7 +209,7 @@ class DroplineEngine(
 
     fun respondRequest(id: Long, accept: Boolean) {
         pendingDeferreds.remove(id)?.complete(accept)
-        _pending.value = _pending.value.filterNot { it.id == id }
+        _pending.update { list -> list.filterNot { it.id == id } }
     }
 
     fun recordDiscoveredPeer(
@@ -941,10 +942,10 @@ class DroplineEngine(
     private suspend fun awaitApproval(req: PendingRequest): Boolean {
         val deferred = CompletableDeferred<Boolean>()
         pendingDeferreds[req.id] = deferred
-        _pending.value = _pending.value + req
+        _pending.update { it + req }
         val accepted = withTimeoutOrNull(60_000L) { deferred.await() } ?: false
         pendingDeferreds.remove(req.id)
-        _pending.value = _pending.value.filterNot { it.id == req.id }
+        _pending.update { list -> list.filterNot { it.id == req.id } }
         return accepted
     }
 
@@ -1033,7 +1034,7 @@ class DroplineEngine(
             detail = detail,
             location = location,
         )
-        _activity.value = (listOf(item) + _activity.value).take(120)
+        _activity.update { (listOf(item) + it).take(120) }
     }
 
     companion object {

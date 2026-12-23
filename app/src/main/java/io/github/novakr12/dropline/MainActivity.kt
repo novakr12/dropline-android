@@ -106,7 +106,7 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    private val notifPermLauncher = registerForActivityResult(
+    private val startPermLauncher = registerForActivityResult(
         ActivityResultContracts.RequestPermission()
     ) { }
 
@@ -147,7 +147,14 @@ class MainActivity : AppCompatActivity() {
             ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS)
             != PackageManager.PERMISSION_GRANTED
         ) {
-            notifPermLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+            startPermLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+        }
+
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q &&
+            ContextCompat.checkSelfPermission(this, Manifest.permission.WRITE_EXTERNAL_STORAGE)
+            != PackageManager.PERMISSION_GRANTED
+        ) {
+            startPermLauncher.launch(Manifest.permission.WRITE_EXTERNAL_STORAGE)
         }
 
         headerSubtitle = findViewById(R.id.headerSubtitle)
@@ -238,7 +245,10 @@ class MainActivity : AppCompatActivity() {
             lifecycleScope.launch {
                 runCatching { engine.sendNote(fp, txt) }
                     .onSuccess { showToast("Note sent via ${it.label}", false) }
-                    .onFailure { showToast(it.message ?: "Failed", true) }
+                    .onFailure {
+                        if (input.text.isEmpty()) input.setText(txt)
+                        showToast(it.message ?: "Failed", true)
+                    }
             }
         }
         findViewById<View>(R.id.btnSendUrl).setOnClickListener {
@@ -264,7 +274,10 @@ class MainActivity : AppCompatActivity() {
             lifecycleScope.launch {
                 runCatching { engine.sendUrl(fp, validUrl) }
                     .onSuccess { showToast("Link opened via ${it.label}", false) }
-                    .onFailure { showToast(it.message ?: "Failed", true) }
+                    .onFailure {
+                        if (input.text.isEmpty()) input.setText(raw)
+                        showToast(it.message ?: "Failed", true)
+                    }
             }
         }
 
