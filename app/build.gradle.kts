@@ -12,8 +12,8 @@ android {
         applicationId = "io.github.novakr12.dropline"
         minSdk = 26
         targetSdk = 36
-        versionCode = 12
-        versionName = "0.1.11"
+        versionCode = 13
+        versionName = "0.1.12"
     }
 
     signingConfigs {
@@ -77,5 +77,6 @@ dependencies {
 
     testImplementation("junit:junit:4.13.2")
     testImplementation("org.json:json:20261213")
+    testImplementation("org.conscrypt:conscrypt-openjdk-uber:2.10.0")
     testImplementation("org.jetbrains.kotlinx:kotlinx-coroutines-test:1.11.0")
 }

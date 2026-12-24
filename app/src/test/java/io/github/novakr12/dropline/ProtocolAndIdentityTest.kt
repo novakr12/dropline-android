@@ -1,6 +1,7 @@
 package io.github.novakr12.dropline
 
 import io.github.novakr12.dropline.core.DeviceIdentity
+import io.github.novakr12.dropline.core.DiscoveredPeer
 import io.github.novakr12.dropline.core.DroplineCallbacks
 import io.github.novakr12.dropline.core.DroplineEngine
 import io.github.novakr12.dropline.core.DroplineProtocol
@@ -14,6 +15,7 @@ import io.github.novakr12.dropline.core.PeerStorage
 import io.github.novakr12.dropline.core.PendingKind
 import io.github.novakr12.dropline.core.ReceivedFileHandle
 import io.github.novakr12.dropline.core.TrustedPeer
+import io.github.novakr12.dropline.core.choosePeer
 import io.github.novakr12.dropline.core.parseHostPort
 import io.github.novakr12.dropline.core.sanitizeRelPath
 import io.github.novakr12.dropline.core.selectBestNetworkIps
@@ -130,7 +132,8 @@ class ProtocolAndIdentityTest {
         assertNull(sanitizeRelPath("../etc/passwd"))
         assertNull(sanitizeRelPath("a/../../b"))
         assertNull(sanitizeRelPath("/abs/path.txt"))
-        assertNull(sanitizeRelPath("C:\\Windows\\system32"))
+        assertEquals("C_/Windows/system32", sanitizeRelPath("C:\\Windows\\system32"))
+        assertEquals("Re_ Invoice.pdf", sanitizeRelPath("Re: Invoice.pdf"))
         assertNull(sanitizeRelPath("foo\u0000bar"))
         assertNull(sanitizeRelPath(""))
         assertEquals("docs/report.pdf", sanitizeRelPath("docs/report.pdf"))
@@ -369,5 +372,25 @@ class ProtocolAndIdentityTest {
             dirB.deleteRecursively()
             dirC.deleteRecursively()
         }
+    }
+
+    @Test
+    fun onlyPairedDevicesAreChosenAutomatically() {
+        fun peer(fp: String, paired: Boolean, online: Boolean) =
+            DiscoveredPeer(fp, fp, OsKind.LINUX, fp, emptyList(), paired, online, 0L)
+        val stranger = peer("stranger", paired = false, online = true)
+        val offline = peer("mine", paired = true, online = false)
+        val online = peer("mine", paired = true, online = true)
+        val other = peer("other", paired = true, online = true)
+        val otherOffline = peer("other", paired = true, online = false)
+
+        assertNull(choosePeer(listOf(stranger), null, false))
+        assertEquals("mine", choosePeer(listOf(stranger, offline), null, false))
+        assertEquals("stranger", choosePeer(listOf(stranger, offline), "stranger", true))
+        assertEquals("mine", choosePeer(listOf(stranger, offline), "stranger", false))
+        assertEquals("other", choosePeer(listOf(online, other), "other", false))
+        assertEquals("mine", choosePeer(listOf(online, otherOffline), "other", false))
+        assertEquals("other", choosePeer(listOf(online, otherOffline), "other", true))
+        assertEquals("mine", choosePeer(listOf(online), "gone", true))
     }
 }

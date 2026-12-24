@@ -1,6 +1,7 @@
 package io.github.novakr12.dropline.core
 
 import java.net.InetSocketAddress
+import java.net.Socket
 import java.security.SecureRandom
 import java.security.cert.X509Certificate
 import javax.net.ssl.KeyManagerFactory
@@ -51,6 +52,7 @@ object DroplineTls {
         endpoints: List<PeerEndpoint>,
         sslContext: SSLContext,
         expectedFp: String? = null,
+        onSocket: (Socket) -> Unit = {},
     ): Triple<SSLSocket, LinkKind, String> {
         require(endpoints.isNotEmpty()) { "No reachable endpoints for peer" }
         val sorted = endpoints.sortedBy { it.kind.priority }
@@ -59,13 +61,15 @@ object DroplineTls {
 
         for ((idx, ep) in sorted.withIndex()) {
             val timeoutMs = if (ep.kind == LinkKind.LAN && hasFallback && idx == 0) 400 else 3000
-            val socket = sslContext.socketFactory.createSocket() as SSLSocket
+            val raw = Socket()
+            onSocket(raw)
             try {
-                socket.tcpNoDelay = true
+                raw.tcpNoDelay = true
+                raw.connect(InetSocketAddress(ep.host, ep.port), timeoutMs)
+                val socket = sslContext.socketFactory.createSocket(raw, ep.host, ep.port, true) as SSLSocket
                 val params = socket.sslParameters
                 params.serverNames = listOf(SNIHostName("dropline.local"))
                 socket.sslParameters = params
-                socket.connect(InetSocketAddress(ep.host, ep.port), timeoutMs)
                 socket.soTimeout = 10_000
                 socket.startHandshake()
                 socket.soTimeout = 30_000
@@ -75,7 +79,7 @@ object DroplineTls {
             } catch (e: Exception) {
                 lastError = e
                 try {
-                    socket.close()
+                    raw.close()
                 } catch (_: Exception) {
                 }
             }

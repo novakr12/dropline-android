@@ -2,12 +2,14 @@ package io.github.novakr12.dropline
 
 import io.github.novakr12.dropline.core.BackupItem
 import io.github.novakr12.dropline.core.DroplineCallbacks
+import io.github.novakr12.dropline.core.DroplineConstants
 import io.github.novakr12.dropline.core.DroplineEngine
 import io.github.novakr12.dropline.core.DroplineProtocol
 import io.github.novakr12.dropline.core.DroplineTls
 import io.github.novakr12.dropline.core.FileMeta
 import io.github.novakr12.dropline.core.LinkKind
 import io.github.novakr12.dropline.core.NetworkIps
+import io.github.novakr12.dropline.core.OsKind
 import io.github.novakr12.dropline.core.OutgoingFile
 import io.github.novakr12.dropline.core.PeerEndpoint
 import io.github.novakr12.dropline.core.PeerStorage
@@ -16,13 +18,17 @@ import io.github.novakr12.dropline.core.ReceivedFileHandle
 import io.github.novakr12.dropline.core.removeAbandonedParts
 import io.github.novakr12.dropline.core.reserveFile
 import io.github.novakr12.dropline.core.sha256Hex
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.cancelAndJoin
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
+import org.conscrypt.Conscrypt
 import org.json.JSONObject
 import org.junit.After
 import org.junit.Assert.assertArrayEquals
@@ -38,7 +44,9 @@ import java.io.IOException
 import java.io.InputStream
 import java.io.OutputStream
 import java.nio.file.Files
+import java.security.Security
 import javax.net.ssl.SSLSocket
+import kotlin.concurrent.thread
 
 class TransferTest {
     private val root = Files.createTempDirectory("dropline-transfer").toFile()
@@ -47,7 +55,14 @@ class TransferTest {
     private var openOutput: (File) -> OutputStream = { FileOutputStream(it) }
     private val receiver = engine("receiver") { openOutput(it) }
 
-    private fun engine(name: String, port: Int = 0, host: String = "127.0.0.1", open: (File) -> OutputStream) = DroplineEngine(
+    private fun engine(
+        name: String,
+        port: Int = 0,
+        host: String = "127.0.0.1",
+        stallTimeoutMs: Long = 30_000L,
+        confirmTimeoutMs: Long = 65_000L,
+        open: (File) -> OutputStream,
+    ) = DroplineEngine(
         File(root, name).apply { mkdirs() },
         name,
         object : DroplineCallbacks {
@@ -75,6 +90,8 @@ class TransferTest {
         bindHost = host,
         portOverride = port,
         networkIpProvider = { NetworkIps(lanIp = "192.0.2.1", tailscaleIp = null) },
+        stallTimeoutMs = stallTimeoutMs,
+        confirmTimeoutMs = confirmTimeoutMs,
     )
 
     @After
@@ -234,7 +251,13 @@ class TransferTest {
         assertEquals("SHA-256 mismatch", ask(sender, damaged, text))
         assertEquals("image clipboard not yet supported", ask(sender, image, text))
         assertEquals("invalid URL", ask(sender, DroplineProtocol.openUrl("file:///etc/passwd")))
+        val largest = ByteArray(DroplineConstants.MAX_STORED_CLIPBOARD_BYTES / 2) { 'a'.code.toByte() }
+        for ((body, answer) in listOf(largest to "ok", largest + 'a'.code.toByte() to "text too large for the phone clipboard")) {
+            val push = DroplineProtocol.clipboardPush("text", body.size.toLong(), sha256Hex(body))
+            assertEquals(answer, ask(sender, push, body))
+        }
         repeat(2) { assertEquals("ok", ask(sender, clip, text)) }
+        assertEquals(2, receiver.activity.value.count { it.summary == "copied" })
         assertEquals("ok", ask(sender, link))
         assertEquals("ok", ask(sender, note))
         assertEquals(
@@ -308,9 +331,13 @@ class TransferTest {
 
         receiver.stop()
         val offline = PhotoBackup(sender, dir, retryDelayMs = 1L)
+        assertEquals("Nothing new. All 1 already sent.", offline.run(computer, { items.take(1) }) { null })
         val third = offline.run(computer, { items.filter { it.key == "c.mp4" } + BackupItem("new", "new.jpg") { "x".byteInputStream() } }) { null }
         assertEquals("1 of 2 backed up. Stopped: can't reach the computer", third)
         assertEquals(false, offline.state.value!!.running)
+
+        offline.forget(computer)
+        assertEquals("0 of 1 backed up. Stopped: can't reach the computer", offline.run(computer, { items.take(1) }) { null })
     }
 
     @Test
@@ -367,5 +394,137 @@ class TransferTest {
         DroplineProtocol.sendStream(wire, ByteArrayInputStream(before + "line 2\n".toByteArray()), before.size.toLong()) {}
 
         assertArrayEquals(before, wire.toByteArray())
+    }
+
+    private suspend fun <T> withFakeReceiver(answer: (SSLSocket) -> Unit, use: suspend () -> T): T {
+        val port = receiver.listeningPort
+        receiver.stop()
+        val server = DroplineTls.createServerSocket(DroplineTls.createSslContext(receiver.identity), "127.0.0.1", port)
+        val worker = thread {
+            runCatching {
+                while (true) {
+                    val socket = server.accept() as SSLSocket
+                    val offer = runCatching { DroplineProtocol.readEnvelope(socket.inputStream) }.getOrNull() ?: continue
+                    DroplineProtocol.writeEnvelope(
+                        socket.outputStream,
+                        DroplineProtocol.fileAccept(offer.getString("transfer_id"), true),
+                    )
+                    answer(socket)
+                }
+            }
+        }
+        try {
+            return use()
+        } finally {
+            server.close()
+            worker.join()
+        }
+    }
+
+    private fun endlessInput() = object : InputStream() {
+        private var left = 64 * 1024 * 1024
+        override fun read(): Int = throw UnsupportedOperationException()
+        override fun read(b: ByteArray, off: Int, len: Int): Int = minOf(len, left).also { left -= it }
+    }
+
+    private fun senderWithAndroidTls(stallTimeoutMs: Long = 30_000L): DroplineEngine {
+        val provider = Conscrypt.newProvider()
+        Security.insertProviderAt(provider, 1)
+        try {
+            return engine("sender", stallTimeoutMs = stallTimeoutMs) { throw UnsupportedOperationException() }
+        } finally {
+            Security.removeProvider(provider.name)
+        }
+    }
+
+    @Test
+    fun receiverThatStopsReadingFailsTheSend() = runBlocking {
+        pair()
+        val impatient = senderWithAndroidTls(stallTimeoutMs = 1_000L)
+        val computer = receiver.identity.fingerprint
+        val open = mutableListOf<SSLSocket>()
+        withFakeReceiver({ open += it }) {
+            val file = OutgoingFile("movie.mkv", ::endlessInput)
+            val send = withTimeout(20_000L) { runCatching { impatient.sendFiles(computer, listOf(file)) } }
+            assertEquals("Peer stopped receiving", send.exceptionOrNull()?.message)
+        }
+        open.forEach { it.close() }
+    }
+
+    @Test
+    fun stopWorksWhileTheReceiverIsStuck() = runBlocking {
+        pair()
+        val stuck = CompletableDeferred<SSLSocket>()
+        withFakeReceiver({ stuck.complete(it) }) {
+            val backup = PhotoBackup(senderWithAndroidTls(), File(root, "sender"))
+            val item = BackupItem("movie.mkv", "movie.mkv", ::endlessInput)
+            val job = launch(Dispatchers.IO) { backup.run(receiver.identity.fingerprint, { listOf(item) }) { null } }
+            withTimeout(20_000L) { stuck.await() }
+            delay(1_000L)
+
+            withTimeout(3_000L) { job.cancelAndJoin() }
+            assertEquals("Stopped. 0 of 1 backed up.", backup.state.value?.message)
+        }
+        stuck.await().close()
+    }
+
+    @Test
+    fun slowSourceAndSlowConfirmationAreNotAStuckReceiver() = runBlocking {
+        pair()
+        val impatient = engine("sender", stallTimeoutMs = 1_000L) { throw UnsupportedOperationException() }
+        val body = "slow".toByteArray()
+        val slowlyConfirm = { socket: SSLSocket ->
+            DroplineProtocol.readExact(socket.inputStream, body.size)
+            Thread.sleep(2_500L)
+            DroplineProtocol.writeEnvelope(socket.outputStream, DroplineProtocol.fileComplete("", true, listOf("saved")))
+        }
+        withFakeReceiver(slowlyConfirm) {
+            val file = OutgoingFile("slow.txt") {
+                object : ByteArrayInputStream(body) {
+                    override fun read(b: ByteArray, off: Int, len: Int): Int {
+                        Thread.sleep(1_500L)
+                        return super.read(b, off, len)
+                    }
+                }
+            }
+            assertEquals(listOf("saved"), impatient.sendFiles(receiver.identity.fingerprint, listOf(file)))
+        }
+    }
+
+    @Test
+    fun backupWaitsLongerForTheConfirmation() = runBlocking {
+        pair()
+        val impatient = engine("sender", confirmTimeoutMs = 500L) { throw UnsupportedOperationException() }
+        val computer = receiver.identity.fingerprint
+        val file = listOf(OutgoingFile("movie.mkv") { "x".byteInputStream() })
+        val confirmLate = { socket: SSLSocket ->
+            DroplineProtocol.readExact(socket.inputStream, 1)
+            Thread.sleep(1_500L)
+            runCatching {
+                DroplineProtocol.writeEnvelope(socket.outputStream, DroplineProtocol.fileComplete("", true, listOf("saved")))
+            }
+            Unit
+        }
+        withFakeReceiver(confirmLate) {
+            val send = runCatching { impatient.sendFiles(computer, file) }
+            assertEquals("Timed out waiting for transfer confirmation", send.exceptionOrNull()?.message)
+            assertEquals(listOf("saved"), impatient.sendFiles(computer, file, backup = true))
+        }
+    }
+
+    @Test
+    fun notesLinksAndClipboardOnlyGoToPairedDevices() = runBlocking {
+        receiver.start()
+        val nearby = receiver.identity.fingerprint
+        val endpoint = PeerEndpoint("127.0.0.1", receiver.listeningPort, LinkKind.LAN)
+        sender.recordDiscoveredPeer("id", "Nearby", OsKind.LINUX, nearby, endpoint)
+
+        val results = listOf(
+            runCatching { sender.sendNote(nearby, "hi") },
+            runCatching { sender.sendUrl(nearby, "https://example.com") },
+            runCatching { sender.sendClipboardText(nearby, "hi") },
+        )
+
+        assertEquals(List(3) { "Pair with this device first" }, results.map { it.exceptionOrNull()?.message })
     }
 }

@@ -12,6 +12,7 @@ import java.io.FilterInputStream
 import java.io.IOException
 import java.io.InputStream
 import java.util.Locale
+import kotlin.coroutines.CoroutineContext
 
 data class BackupItem(
     val key: String,
@@ -26,11 +27,14 @@ data class BackupState(
 
 private class UnreadableFileException(cause: Exception) : IOException(cause)
 
-private class PhotoStream(input: InputStream) : FilterInputStream(input) {
-    override fun read(b: ByteArray, off: Int, len: Int): Int = try {
-        super.read(b, off, len)
-    } catch (e: IOException) {
-        throw UnreadableFileException(e)
+private class PhotoStream(input: InputStream, private val context: CoroutineContext) : FilterInputStream(input) {
+    override fun read(b: ByteArray, off: Int, len: Int): Int {
+        context.ensureActive()
+        return try {
+            super.read(b, off, len)
+        } catch (e: IOException) {
+            throw UnreadableFileException(e)
+        }
     }
 }
 
@@ -72,7 +76,7 @@ class PhotoBackup(
             result = when {
                 total == 0 -> "No photos or videos found in your Camera folder"
                 unreadable > 0 -> "$done of $total backed up. $unreadable could not be read."
-                remaining.isEmpty() -> "Nothing new. All $total are backed up."
+                remaining.isEmpty() -> "Nothing new. All $total already sent."
                 else -> "All $total backed up. ${remaining.size} new."
             }
         } catch (e: CancellationException) {
@@ -93,7 +97,7 @@ class PhotoBackup(
         val name = item.relPath.substringAfterLast('/')
         val file = OutgoingFile(item.relPath) {
             try {
-                PhotoStream(item.open())
+                PhotoStream(item.open(), context)
             } catch (e: Exception) {
                 throw UnreadableFileException(e)
             }

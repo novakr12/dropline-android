@@ -25,6 +25,8 @@ import io.github.novakr12.dropline.core.DroplineCallbacks
 import io.github.novakr12.dropline.core.DroplineEngine
 import io.github.novakr12.dropline.core.NsdDiscovery
 import io.github.novakr12.dropline.core.OutgoingFile
+import io.github.novakr12.dropline.core.PendingKind
+import io.github.novakr12.dropline.core.PendingRequest
 import io.github.novakr12.dropline.core.PhotoBackup
 import io.github.novakr12.dropline.core.ReceivedFileHandle
 import io.github.novakr12.dropline.core.removeAbandonedParts
@@ -57,6 +59,9 @@ class DroplineApp : Application(), DroplineCallbacks {
     private var awakeJobs = 0
     private var receiverServiceRunning = false
 
+    @Volatile
+    var windowVisible = false
+
     override fun onCreate() {
         super.onCreate()
         createNotificationChannels()
@@ -68,6 +73,7 @@ class DroplineApp : Application(), DroplineCallbacks {
         )
         nsd = NsdDiscovery(this, engine)
         photoBackup = PhotoBackup(engine, filesDir)
+        appScope.launch { engine.pending.collect(::showWaitingRequests) }
         appScope.launch {
             removeAbandonedParts(legacyDownloadDir())
             engine.start()
@@ -98,10 +104,11 @@ class DroplineApp : Application(), DroplineCallbacks {
         stopService(Intent(this, DroplineService::class.java))
     }
 
-    fun startPhotoBackup(peerFp: String) {
-        if (backupJob?.isActive == true) return
+    fun startPhotoBackup(peerFp: String, everything: Boolean) {
+        if (backupJob?.isCompleted == false) return
         backupJob = appScope.launch {
             keepAwake("dropline:photo-backup") { stayAwake ->
+                if (everything) photoBackup.forget(peerFp)
                 val result = photoBackup.run(
                     peerFp,
                     findItems = { findCameraPhotos(engine.config.value.deviceName) },
@@ -266,7 +273,7 @@ class DroplineApp : Application(), DroplineCallbacks {
             } catch (_: Exception) {
             }
             val preview = text.lineSequence().firstOrNull()?.take(80).orEmpty()
-            postNotification("Clipboard from $peerName", preview, copyText = text)
+            postNotification("Clipboard from $peerName", preview, copyText = text, forcedId = CLIPBOARD_NOTIF_ID)
         }
     }
 
@@ -290,20 +297,38 @@ class DroplineApp : Application(), DroplineCallbacks {
 
     override fun onFileReceived(peerName: String, summary: String, location: String?) {
         val id = notifIds.getAndIncrement()
+        postNotification("From $peerName", summary, pendingIntent = openAppIntent(id), forcedId = id)
+    }
+
+    private fun openAppIntent(id: Int): PendingIntent {
         val openIntent = Intent(this, MainActivity::class.java).apply {
             addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP)
         }
-        val pi = PendingIntent.getActivity(
+        return PendingIntent.getActivity(
             this,
             id,
             openIntent,
             PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
         )
-        postNotification("From $peerName", summary, pendingIntent = pi, forcedId = id)
     }
 
     override fun onPaired(peerName: String) {
         postNotification("Dropline", "Paired with $peerName")
+    }
+
+    private fun showWaitingRequests(requests: List<PendingRequest>) {
+        val request = requests.lastOrNull()
+        if (request == null) {
+            (getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager).cancel(REQUEST_NOTIF_ID)
+        } else if (!windowVisible) {
+            val wants = if (request.kind is PendingKind.FileOffer) "wants to send you files" else "wants to pair"
+            postNotification(
+                "Dropline",
+                "${request.peerName} $wants",
+                pendingIntent = openAppIntent(REQUEST_NOTIF_ID),
+                forcedId = REQUEST_NOTIF_ID,
+            )
+        }
     }
 
     fun pushClipboardToBestPeer(text: String) {
@@ -351,8 +376,9 @@ class DroplineApp : Application(), DroplineCallbacks {
             .setContentTitle(title)
             .setContentText(body)
             .setAutoCancel(true)
+            .setOnlyAlertOnce(true)
         if (pendingIntent != null) builder.setContentIntent(pendingIntent)
-        if (!copyText.isNullOrEmpty()) {
+        if (!copyText.isNullOrEmpty() && copyText.length <= MAX_COPY_ACTION_CHARS) {
             val copyIntent = Intent(this, CopyActionReceiver::class.java)
                 .putExtra(CopyActionReceiver.EXTRA_TEXT, copyText)
             val copyPi = PendingIntent.getBroadcast(
@@ -372,6 +398,9 @@ class DroplineApp : Application(), DroplineCallbacks {
 
     companion object {
         private const val WAKE_LOCK_MS = 30 * 60_000L
+        private const val REQUEST_NOTIF_ID = 2
+        private const val CLIPBOARD_NOTIF_ID = 3
+        private const val MAX_COPY_ACTION_CHARS = 100_000
         const val CHANNEL_BG = "dropline_bg"
         const val CHANNEL_EVENTS = "dropline_events"
     }

@@ -590,6 +590,21 @@
                         android:text="Copies camera photos and videos to your computer over Wi-Fi. Nothing is deleted."
                         android:textColor="@color/dl_muted"
                         android:textSize="12sp" />
+
+                    <TextView
+                        android:id="@+id/btnBackupAgain"
+                        android:layout_width="wrap_content"
+                        android:layout_height="wrap_content"
+                        android:layout_marginTop="10dp"
+                        android:background="@drawable/bg_btn_subtle"
+                        android:clickable="true"
+                        android:focusable="true"
+                        android:gravity="center"
+                        android:paddingHorizontal="14dp"
+                        android:paddingVertical="9dp"
+                        android:text="Back up everything again"
+                        android:textColor="@color/dl_text"
+                        android:textSize="12sp" />
                 </LinearLayout>
 
                 <!-- Settings Card -->

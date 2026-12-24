@@ -63,6 +63,8 @@ class DroplineEngine(
     private val bindHost: String = "0.0.0.0",
     private val portOverride: Int? = null,
     private val networkIpProvider: () -> NetworkIps = ::detectNetworkIps,
+    private val stallTimeoutMs: Long = 30_000L,
+    private val confirmTimeoutMs: Long = 65_000L,
 ) {
     val storage = PeerStorage(storageDir)
     val identity: DeviceIdentity = DeviceIdentity.loadOrCreate(storageDir)
@@ -79,9 +81,6 @@ class DroplineEngine(
     private val trustedByFp = linkedMapOf<String, TrustedPeer>()
     private val liveByFp = linkedMapOf<String, DiscoveredPeer>()
     private val pendingDeferreds = ConcurrentHashMap<Long, CompletableDeferred<Boolean>>()
-
-    @Volatile
-    private var lastRemoteClipHash: String? = null
 
     private val _config = MutableStateFlow(storage.loadConfig(defaultDeviceName))
     val config: StateFlow<AppConfig> = _config.asStateFlow()
@@ -341,10 +340,28 @@ class DroplineEngine(
         }
     }
 
-    private fun connectVerified(peerFp: String): Triple<String, SSLSocket, LinkKind> {
+    private fun connectVerified(peerFp: String, guard: SocketGuard): Triple<String, SSLSocket, LinkKind> {
         val (peerName, endpoints) = resolveEndpoints(peerFp)
-        val (sock, link, _) = DroplineTls.connectToEndpoints(endpoints, sslContext, peerFp)
+        val (sock, link, _) = DroplineTls.connectToEndpoints(endpoints, sslContext, peerFp, guard::track)
         return Triple(peerName, sock, link)
+    }
+
+    private suspend fun sendToPaired(
+        peerFp: String,
+        opName: String,
+        write: (OutputStream) -> Unit,
+    ): Pair<String, LinkKind> {
+        val paired = synchronized(lock) { trustedByFp.containsKey(peerFp.lowercase(Locale.ROOT)) }
+        check(paired) { "Pair with this device first" }
+        val guard = SocketGuard(stallTimeoutMs)
+        return guard.run {
+            val (peerName, sock, link) = connectVerified(peerFp, guard)
+            sock.use {
+                write(guard.outputOf(it))
+                expectAck(it, opName)
+            }
+            peerName to link
+        }
     }
 
     private fun expectAck(sock: SSLSocket, opName: String) {
@@ -464,8 +481,9 @@ class DroplineEngine(
         require(files.isNotEmpty()) { "No files selected" }
         val (peerName, _) = resolveEndpoints(peerFp)
         val transferId = "${java.lang.Long.toHexString(System.currentTimeMillis())}-${nextId.getAndIncrement()}"
+        val guard = SocketGuard(stallTimeoutMs)
         try {
-            sendFilesInner(peerFp, files, transferId, peerName, backup, report)
+            guard.run { sendFilesInner(peerFp, files, transferId, peerName, backup, guard, report) }
         } catch (e: Throwable) {
             if (!backup) {
                 report(
@@ -485,6 +503,7 @@ class DroplineEngine(
         transferId: String,
         peerName: String,
         backup: Boolean,
+        guard: SocketGuard,
         report: (TransferProgress) -> Unit,
     ): List<String> {
         report(
@@ -501,7 +520,7 @@ class DroplineEngine(
             )
         )
 
-        if (!backup) connectVerified(peerFp).second.close()
+        if (!backup) connectVerified(peerFp, guard).second.close()
 
         val metas = mutableListOf<FileMeta>()
         var totalBytes = 0L
@@ -512,8 +531,9 @@ class DroplineEngine(
             metas.add(FileMeta(safeName, size, sha))
         }
 
-        val (_, sock, link) = connectVerified(peerFp)
+        val (_, sock, link) = connectVerified(peerFp, guard)
         return sock.use {
+            val out = guard.outputOf(it)
             it.soTimeout = 65_000 // The other side has 60 s to approve.
             val offer = DroplineProtocol.fileOffer(transferId, metas, totalBytes, backup)
             val offerBytes = offer.toString().toByteArray(StandardCharsets.UTF_8).size
@@ -521,7 +541,7 @@ class DroplineEngine(
                 "Too many files for one transfer; send fewer at a time"
             }
             val accept = try {
-                DroplineProtocol.writeEnvelope(it.outputStream, offer)
+                DroplineProtocol.writeEnvelope(out, offer)
                 DroplineProtocol.readEnvelope(it.inputStream)
             } catch (e: IOException) {
                 if (offerBytes <= DroplineConstants.MAX_ENVELOPE_BYTES) throw e
@@ -540,9 +560,13 @@ class DroplineEngine(
                 }
                 try {
                     val sendError = runCatching {
-                        sendFileContents(it, files, metas, transferId, peerName, report) { reply.isCompleted }
+                        sendFileContents(out, files, metas, transferId, peerName, report) { reply.isCompleted }
                     }.exceptionOrNull()
-                    val patience = if (sendError == null) CONFIRM_TIMEOUT_MS else FAILURE_REASON_TIMEOUT_MS
+                    val patience = when {
+                        sendError != null -> FAILURE_REASON_TIMEOUT_MS
+                        backup -> BACKUP_CONFIRM_TIMEOUT_MS
+                        else -> confirmTimeoutMs
+                    }
                     val answer = withTimeoutOrNull(patience) { reply.await() }
                     answer?.getOrNull()
                         ?: throw sendError
@@ -576,7 +600,7 @@ class DroplineEngine(
     }
 
     private fun sendFileContents(
-        sock: SSLSocket,
+        out: OutputStream,
         files: List<OutgoingFile>,
         metas: List<FileMeta>,
         transferId: String,
@@ -591,7 +615,7 @@ class DroplineEngine(
             var localDone = 0L
             var lastEmit = 0L
             f.openInput().use { input ->
-                DroplineProtocol.sendStream(sock.outputStream, input, meta.size) { chunk ->
+                DroplineProtocol.sendStream(out, input, meta.size) { chunk ->
                     check(!stopped()) { "Peer stopped receiving" }
                     localDone += chunk
                     val now = System.currentTimeMillis()
@@ -621,46 +645,40 @@ class DroplineEngine(
         val bytes = text.toByteArray(StandardCharsets.UTF_8)
         require(bytes.isNotEmpty()) { "Clipboard is empty" }
         require(bytes.size <= DroplineConstants.MAX_CLIPBOARD_BYTES) { "Clipboard exceeds 16 MB" }
-        val (peerName, sock, link) = connectVerified(peerFp)
-        sock.use {
+        val (peerName, link) = sendToPaired(peerFp, "Clipboard push") {
             DroplineProtocol.writeEnvelope(
-                it.outputStream,
+                it,
                 DroplineProtocol.clipboardPush(
                     "text",
                     bytes.size.toLong(),
                     sha256Hex(bytes),
                 ),
             )
-            it.outputStream.write(bytes)
-            it.outputStream.flush()
-            expectAck(it, "Clipboard push")
-            val preview = text.lineSequence().firstOrNull()?.trim()?.take(64).orEmpty()
-            emitActivity(peerName, ActivityKind.CLIPBOARD_SENT, preview, "via ${link.label}")
-            link
+            it.write(bytes)
+            it.flush()
         }
+        val preview = text.lineSequence().firstOrNull()?.trim()?.take(64).orEmpty()
+        emitActivity(peerName, ActivityKind.CLIPBOARD_SENT, preview, "via ${link.label}")
+        link
     }
 
     suspend fun sendUrl(peerFp: String, url: String): LinkKind = withContext(Dispatchers.IO) {
         val clean = validateOpenUrl(url) ?: throw IllegalArgumentException("Only http:// and https:// URLs are allowed")
-        val (peerName, sock, link) = connectVerified(peerFp)
-        sock.use {
-            DroplineProtocol.writeEnvelope(it.outputStream, DroplineProtocol.openUrl(clean))
-            expectAck(it, "URL push")
-            emitActivity(peerName, ActivityKind.URL_SENT, clean, "via ${link.label}")
-            link
+        val (peerName, link) = sendToPaired(peerFp, "URL push") {
+            DroplineProtocol.writeEnvelope(it, DroplineProtocol.openUrl(clean))
         }
+        emitActivity(peerName, ActivityKind.URL_SENT, clean, "via ${link.label}")
+        link
     }
 
     suspend fun sendNote(peerFp: String, text: String): LinkKind = withContext(Dispatchers.IO) {
         val clean = text.trim()
         require(clean.isNotEmpty()) { "Note is empty" }
-        val (peerName, sock, link) = connectVerified(peerFp)
-        sock.use {
-            DroplineProtocol.writeEnvelope(it.outputStream, DroplineProtocol.notePush(clean))
-            expectAck(it, "Note push")
-            emitActivity(peerName, ActivityKind.NOTE_SENT, clean, "via ${link.label}")
-            link
+        val (peerName, link) = sendToPaired(peerFp, "Note push") {
+            DroplineProtocol.writeEnvelope(it, DroplineProtocol.notePush(clean))
         }
+        emitActivity(peerName, ActivityKind.NOTE_SENT, clean, "via ${link.label}")
+        link
     }
 
     private suspend fun handleConnection(socket: SSLSocket) {
@@ -889,14 +907,13 @@ class DroplineEngine(
                 ack(false, "SHA-256 mismatch")
                 return
             }
-            if (lastRemoteClipHash.equals(gotSha, ignoreCase = true)) {
-                ack(true)
-                return
-            }
             val kind = msg.optString("kind")
             if (kind == "text") {
-                lastRemoteClipHash = gotSha
                 val text = String(data, StandardCharsets.UTF_8)
+                if (maxOf(data.size, text.length * 2) > DroplineConstants.MAX_STORED_CLIPBOARD_BYTES) {
+                    ack(false, "text too large for the phone clipboard")
+                    return
+                }
                 callbacks.onClipboardText(peer.name, text)
                 val preview = text.lineSequence().firstOrNull()?.trim()?.take(64).orEmpty()
                 emitActivity(peer.name, ActivityKind.CLIPBOARD_RECEIVED, preview, "synced")
@@ -1041,7 +1058,7 @@ class DroplineEngine(
     companion object {
         private const val MAX_INBOUND_CONNECTIONS = 16
         private const val PEER_STALE_MS = 90_000L
-        private const val CONFIRM_TIMEOUT_MS = 65_000L
+        private const val BACKUP_CONFIRM_TIMEOUT_MS = 10 * 60_000L
         private const val FAILURE_REASON_TIMEOUT_MS = 2_000L
         private const val DISCARD_TIMEOUT_MS = 5_000
     }

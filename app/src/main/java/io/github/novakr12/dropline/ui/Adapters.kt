@@ -118,8 +118,6 @@ class ActivityAdapter(
             ActivityKind.NOTE_SENT,
             ActivityKind.URL_RECEIVED,
             ActivityKind.URL_SENT,
-            ActivityKind.CLIPBOARD_RECEIVED,
-            ActivityKind.CLIPBOARD_SENT,
         )
         holder.copy.visibility = if (copyable) View.VISIBLE else View.GONE
         holder.copy.setOnClickListener { onCopy(item.summary) }

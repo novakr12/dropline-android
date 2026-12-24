@@ -34,6 +34,7 @@ import io.github.novakr12.dropline.core.OsKind
 import io.github.novakr12.dropline.core.PairingInfo
 import io.github.novakr12.dropline.core.PendingKind
 import io.github.novakr12.dropline.core.TransferDirection
+import io.github.novakr12.dropline.core.choosePeer
 import io.github.novakr12.dropline.core.detectNetworkIps
 import io.github.novakr12.dropline.core.formatBytes
 import io.github.novakr12.dropline.core.shortFingerprint
@@ -51,9 +52,11 @@ class MainActivity : AppCompatActivity() {
     private val engine get() = app.engine
 
     private var selectedFp: String? = null
+    private var selectedByUser = false
     private var currentPeers: List<DiscoveredPeer> = emptyList()
     private var currentTab = 0
     private var backupFp: String? = null
+    private var backupEverything = false
     private var lastQrUri: String? = null
     private var lastQrBitmap: Bitmap? = null
 
@@ -85,6 +88,7 @@ class MainActivity : AppCompatActivity() {
     private lateinit var localQrImage: ImageView
     private lateinit var toastBar: TextView
     private lateinit var btnBackup: TextView
+    private lateinit var btnBackupAgain: View
     private lateinit var backupStatus: TextView
     private lateinit var tabDevices: View
     private lateinit var tabActivity: View
@@ -120,7 +124,9 @@ class MainActivity : AppCompatActivity() {
         setContentView(R.layout.activity_main)
 
         selectedFp = savedInstanceState?.getString(STATE_SELECTED_FP)
+        selectedByUser = savedInstanceState?.getBoolean(STATE_SELECTED_BY_USER) ?: false
         backupFp = savedInstanceState?.getString(STATE_BACKUP_FP)
+        backupEverything = savedInstanceState?.getBoolean(STATE_BACKUP_EVERYTHING) ?: false
         currentTab = savedInstanceState?.getInt(STATE_CURRENT_TAB, 0) ?: 0
 
         val root = findViewById<View>(R.id.rootContainer)
@@ -182,6 +188,7 @@ class MainActivity : AppCompatActivity() {
         localQrImage = findViewById(R.id.localQrImage)
         toastBar = findViewById(R.id.toastBar)
         btnBackup = findViewById(R.id.btnBackup)
+        btnBackupAgain = findViewById(R.id.btnBackupAgain)
         backupStatus = findViewById(R.id.backupStatus)
         tabDevices = findViewById(R.id.tabDevices)
         tabActivity = findViewById(R.id.tabActivity)
@@ -197,9 +204,7 @@ class MainActivity : AppCompatActivity() {
 
         peerAdapter = PeerAdapter(
             onSelect = { peer ->
-                selectedFp = peer.fingerprint
-                updateSelectedUi()
-                peerAdapter.submit(currentPeers, selectedFp)
+                selectPeer(peer.fingerprint)
             },
             onClip = { peer -> sendCurrentClipboard(peer.fingerprint) },
             onPair = { peer ->
@@ -226,6 +231,7 @@ class MainActivity : AppCompatActivity() {
             if (selectedFp == null) {
                 showToast("Select a device first", true)
             } else {
+                selectedByUser = true
                 pickFilesLauncher.launch(arrayOf("*/*"))
             }
         }
@@ -296,8 +302,9 @@ class MainActivity : AppCompatActivity() {
         }
 
         btnBackup.setOnClickListener {
-            if (app.photoBackup.state.value?.running == true) app.stopPhotoBackup() else chooseBackupComputer()
+            if (app.photoBackup.state.value?.running == true) app.stopPhotoBackup() else chooseBackupComputer(false)
         }
+        btnBackupAgain.setOnClickListener { chooseBackupComputer(true) }
 
         val nameInput = findViewById<EditText>(R.id.settingName)
         val portInput = findViewById<EditText>(R.id.settingPort)
@@ -338,17 +345,25 @@ class MainActivity : AppCompatActivity() {
 
     override fun onStart() {
         super.onStart()
+        app.windowVisible = true
         if (engine.config.value.receiveInBackground) {
             app.startReceiverService()
         }
         refreshNetwork()
     }
 
+    override fun onStop() {
+        app.windowVisible = false
+        super.onStop()
+    }
+
     override fun onSaveInstanceState(outState: Bundle) {
         super.onSaveInstanceState(outState)
         outState.putInt(STATE_CURRENT_TAB, currentTab)
         selectedFp?.let { outState.putString(STATE_SELECTED_FP, it) }
+        outState.putBoolean(STATE_SELECTED_BY_USER, selectedByUser)
         backupFp?.let { outState.putString(STATE_BACKUP_FP, it) }
+        outState.putBoolean(STATE_BACKUP_EVERYTHING, backupEverything)
     }
 
     override fun onNewIntent(intent: Intent) {
@@ -381,10 +396,9 @@ class MainActivity : AppCompatActivity() {
                 launch {
                     engine.peers.collect { list ->
                         currentPeers = list
-                        if (selectedFp == null || list.none { it.fingerprint.equals(selectedFp, true) }) {
-                            selectedFp = list.firstOrNull { it.paired && it.online }?.fingerprint
-                                ?: list.firstOrNull()?.fingerprint
-                        }
+                        val chosen = choosePeer(list, selectedFp, selectedByUser)
+                        selectedByUser = selectedByUser && chosen == selectedFp
+                        selectedFp = chosen
                         emptyPeers.visibility = if (list.isEmpty()) View.VISIBLE else View.GONE
                         peerAdapter.submit(list, selectedFp)
                         updateSelectedUi()
@@ -470,6 +484,7 @@ class MainActivity : AppCompatActivity() {
                 launch {
                     app.photoBackup.state.collect { state ->
                         btnBackup.text = if (state?.running == true) "Stop" else "Back up now"
+                        btnBackupAgain.visibility = if (state?.running == true) View.GONE else View.VISIBLE
                         if (state != null) backupStatus.text = state.message
                     }
                 }
@@ -480,7 +495,8 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    private fun chooseBackupComputer() {
+    private fun chooseBackupComputer(everything: Boolean) {
+        backupEverything = everything
         val computers = currentPeers.filter { it.paired && it.os != OsKind.ANDROID }
         when (computers.size) {
             0 -> showToast("Pair with a computer first", true)
@@ -500,7 +516,7 @@ class MainActivity : AppCompatActivity() {
     private fun startBackupIfAllowed() {
         val fp = backupFp ?: return
         if (canReadAllPhotos()) {
-            app.startPhotoBackup(fp)
+            app.startPhotoBackup(fp, backupEverything)
         } else {
             showToast("Allow access to all photos and videos in Android settings", true)
         }
@@ -554,6 +570,13 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    private fun selectPeer(fp: String) {
+        selectedFp = fp
+        selectedByUser = true
+        updateSelectedUi()
+        peerAdapter.submit(currentPeers, selectedFp)
+    }
+
     private fun updateSelectedUi() {
         val peer = currentPeers.firstOrNull { it.fingerprint.equals(selectedFp, true) }
         sendTargetLabel.text = peer?.let { "Send to ${it.name}" } ?: "Select a device"
@@ -584,7 +607,7 @@ class MainActivity : AppCompatActivity() {
         lifecycleScope.launch {
             runCatching { engine.pairTarget(target, displayName) }
                 .onSuccess { (peer, sas) ->
-                    selectedFp = peer.fingerprint
+                    selectPeer(peer.fingerprint)
                     showToast("Paired with ${peer.name} (SAS $sas)", false)
                     selectTab(0)
                 }
@@ -650,6 +673,8 @@ class MainActivity : AppCompatActivity() {
     companion object {
         private const val STATE_CURRENT_TAB = "current_tab"
         private const val STATE_SELECTED_FP = "selected_fp"
+        private const val STATE_SELECTED_BY_USER = "selected_by_user"
         private const val STATE_BACKUP_FP = "backup_fp"
+        private const val STATE_BACKUP_EVERYTHING = "backup_everything"
     }
 }

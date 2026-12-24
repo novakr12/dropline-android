@@ -15,6 +15,7 @@ object DroplineConstants {
     const val MAX_TRUSTED_ENVELOPE_BYTES = 4 * 1024 * 1024
     const val CHUNK_SIZE = 256 * 1024
     const val MAX_CLIPBOARD_BYTES = 16 * 1024 * 1024
+    const val MAX_STORED_CLIPBOARD_BYTES = 800 * 1024
 }
 
 enum class OsKind(val wire: String, val label: String) {
@@ -193,6 +194,12 @@ data class NetworkIps(
     val tailscaleIp: String?,
 )
 
+fun choosePeer(peers: List<DiscoveredPeer>, selected: String?, byUser: Boolean): String? {
+    val current = peers.firstOrNull { it.fingerprint.equals(selected, ignoreCase = true) }
+    if (current != null && (byUser || (current.paired && current.online))) return selected
+    return (peers.firstOrNull { it.paired && it.online } ?: peers.firstOrNull { it.paired })?.fingerprint
+}
+
 fun sha256Hex(bytes: ByteArray): String {
     val digest = MessageDigest.getInstance("SHA-256").digest(bytes)
     return bytesToHex(digest)
@@ -257,8 +264,8 @@ fun sanitizeRelPath(raw: String): String? {
     val parts = mutableListOf<String>()
     for (seg in normalized.split('/')) {
         if (seg.isEmpty() || seg == ".") continue
-        if (seg == ".." || seg.contains(':')) return null
-        parts.add(seg)
+        if (seg == "..") return null
+        parts.add(seg.replace(':', '_'))
     }
     return if (parts.isEmpty()) null else parts.joinToString("/")
 }
