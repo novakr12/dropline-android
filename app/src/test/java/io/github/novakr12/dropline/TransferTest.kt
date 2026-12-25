@@ -49,6 +49,7 @@ import java.io.FileOutputStream
 import java.io.IOException
 import java.io.InputStream
 import java.io.OutputStream
+import java.net.BindException
 import java.nio.file.Files
 import java.security.Security
 import javax.net.ssl.SSLSocket
@@ -405,7 +406,15 @@ class TransferTest {
     private suspend fun <T> withFakeReceiver(answer: (SSLSocket) -> Unit, use: suspend () -> T): T {
         val port = receiver.listeningPort
         receiver.stop()
-        val server = DroplineTls.createServerSocket(DroplineTls.createSslContext(receiver.identity), "127.0.0.1", port)
+        val tls = DroplineTls.createSslContext(receiver.identity)
+        val server = withTimeout(5_000L) {
+            var opened = runCatching { DroplineTls.createServerSocket(tls, "127.0.0.1", port) }
+            while (opened.exceptionOrNull() is BindException) {
+                delay(10L)
+                opened = runCatching { DroplineTls.createServerSocket(tls, "127.0.0.1", port) }
+            }
+            opened.getOrThrow()
+        }
         val worker = thread {
             runCatching {
                 while (true) {
