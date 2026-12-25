@@ -700,7 +700,7 @@ class MainActivity : AppCompatActivity() {
                 button.alpha = 1f
                 val latest = result.getOrNull()
                 if (latest != null) {
-                    status.text = "Dropline v$current · Version $latest is out."
+                    status.text = "Dropline v$current · $latest is out."
                     button.text = "Download"
                     val padLeft = button.paddingLeft
                     val padTop = button.paddingTop
@@ -714,7 +714,7 @@ class MainActivity : AppCompatActivity() {
                     status.text = "Dropline v$current · You're up to date."
                     button.text = "Check for updates"
                 } else {
-                    status.text = "Dropline v$current · Couldn't check for updates."
+                    status.text = "Dropline v$current · Couldn't check."
                     button.text = "Check for updates"
                 }
             }
