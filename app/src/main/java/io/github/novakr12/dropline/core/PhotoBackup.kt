@@ -23,9 +23,12 @@ data class BackupItem(
 data class BackupState(
     val running: Boolean,
     val message: String,
-    val position: Int = 0,
-    val total: Int = 0,
-)
+    val batch: Batch? = null,
+    val photo: TransferProgress? = null,
+) {
+    val fraction: Double
+        get() = if (batch == null) 0.0 else (batch.number - 1 + (photo?.fileFraction ?: 0.0)) / batch.total
+}
 
 private val STORAGE_ROOT = Regex("^/storage/(?:emulated/\\d+|[^/]+)/")
 
@@ -72,10 +75,10 @@ class PhotoBackup(
             total = items.size
             done = total - remaining.size
             var unreadable = 0
-            for (item in remaining) {
+            for ((index, item) in remaining.withIndex()) {
                 blocked()?.let { error(it) }
                 try {
-                    sendWithRetries(peerFp, item, done + unreadable + 1, total)
+                    sendWithRetries(peerFp, item, Batch(index + 1, remaining.size))
                     doneFile.appendText("${item.key}\n")
                     done++
                 } catch (_: UnreadableFileException) {
@@ -101,7 +104,7 @@ class PhotoBackup(
         return result
     }
 
-    private suspend fun sendWithRetries(peerFp: String, item: BackupItem, position: Int, total: Int) {
+    private suspend fun sendWithRetries(peerFp: String, item: BackupItem, batch: Batch) {
         val context = currentCoroutineContext()
         val name = item.relPath.substringAfterLast('/')
         val file = OutgoingFile(item.relPath) {
@@ -113,14 +116,13 @@ class PhotoBackup(
         }
         for (attempt in 1..MAX_ATTEMPTS) {
             try {
-                engine.sendFiles(peerFp, listOf(file), backup = true) { progress ->
+                engine.sendFiles(peerFp, listOf(file), backup = true, batch = batch) { progress ->
                     context.ensureActive()
-                    val percent = if (progress.bytesTotal > 0) progress.bytesDone * 100 / progress.bytesTotal else 0
                     _state.value = BackupState(
                         running = true,
-                        message = "$position of $total · $name · $percent%",
-                        position = position,
-                        total = total,
+                        message = "(${batch.number}/${batch.total}) $name",
+                        batch = batch,
+                        photo = progress,
                     )
                 }
                 return

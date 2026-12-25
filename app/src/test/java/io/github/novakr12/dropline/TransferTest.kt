@@ -3,6 +3,7 @@ package io.github.novakr12.dropline
 import io.github.novakr12.dropline.core.ActivityKind
 import io.github.novakr12.dropline.core.AppConfig
 import io.github.novakr12.dropline.core.BackupItem
+import io.github.novakr12.dropline.core.Batch
 import io.github.novakr12.dropline.core.CAMERA_FOLDER
 import io.github.novakr12.dropline.core.DroplineCallbacks
 import io.github.novakr12.dropline.core.DroplineConstants
@@ -37,6 +38,7 @@ import org.json.JSONObject
 import org.junit.After
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -551,6 +553,16 @@ class TransferTest {
             assertTrue(item.locations.all { File(it).isFile })
             assertEquals(item.locations, receiver.transfer.value?.saved)
         }
+    }
+
+    @Test
+    fun fileOffersCarryTheBackupBatch() {
+        val files = listOf(FileMeta("a.jpg", 1L, ""))
+        val batched = DroplineProtocol.fileOffer("id", files, 1L, backup = true, batch = Batch(12, 100))
+
+        assertEquals(12, batched.getJSONObject("batch").getInt("number"))
+        assertEquals(100, batched.getJSONObject("batch").getInt("total"))
+        assertFalse(DroplineProtocol.fileOffer("id", files, 1L).has("batch"))
     }
 
     @Test

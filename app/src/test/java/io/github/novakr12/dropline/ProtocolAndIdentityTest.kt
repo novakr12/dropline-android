@@ -193,6 +193,7 @@ class ProtocolAndIdentityTest {
                 port = 43430,
                 autoAcceptPaired = false,
                 receiveInBackground = false,
+                checkForUpdates = false,
             )
             storage.saveConfig(cfg)
             assertEquals(cfg, storage.loadConfig("Fallback"))

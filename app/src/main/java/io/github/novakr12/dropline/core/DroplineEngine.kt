@@ -476,6 +476,7 @@ class DroplineEngine(
         peerFp: String,
         files: List<OutgoingFile>,
         backup: Boolean = false,
+        batch: Batch? = null,
         report: (TransferProgress) -> Unit = { _transfer.value = it },
     ): List<String> = withContext(Dispatchers.IO) {
         require(files.isNotEmpty()) { "No files selected" }
@@ -483,7 +484,7 @@ class DroplineEngine(
         val transferId = "${java.lang.Long.toHexString(System.currentTimeMillis())}-${nextId.getAndIncrement()}"
         val guard = SocketGuard(stallTimeoutMs)
         try {
-            guard.run { sendFilesInner(peerFp, files, transferId, peerName, backup, guard, report) }
+            guard.run { sendFilesInner(peerFp, files, transferId, peerName, backup, batch, guard, report) }
         } catch (e: Throwable) {
             if (!backup) {
                 report(
@@ -503,6 +504,7 @@ class DroplineEngine(
         transferId: String,
         peerName: String,
         backup: Boolean,
+        batch: Batch?,
         guard: SocketGuard,
         report: (TransferProgress) -> Unit,
     ): List<String> {
@@ -535,7 +537,7 @@ class DroplineEngine(
         return sock.use {
             val out = guard.outputOf(it)
             it.soTimeout = 65_000 // The other side has 60 s to approve.
-            val offer = DroplineProtocol.fileOffer(transferId, metas, totalBytes, backup)
+            val offer = DroplineProtocol.fileOffer(transferId, metas, totalBytes, backup, batch)
             val offerBytes = offer.toString().toByteArray(StandardCharsets.UTF_8).size
             check(offerBytes <= DroplineConstants.MAX_TRUSTED_ENVELOPE_BYTES) {
                 "Too many files for one transfer; send fewer at a time"
@@ -631,6 +633,8 @@ class DroplineEngine(
                                 bytesDone = bytesDone + localDone,
                                 bytesTotal = totalBytes,
                                 finished = false,
+                                fileBytesDone = localDone,
+                                fileBytesTotal = meta.size,
                             )
                         )
                         lastEmit = now
@@ -862,7 +866,13 @@ class DroplineEngine(
                             received += chunk
                             val now = System.currentTimeMillis()
                             if (now - lastEmit >= 80 || received == progress.bytesTotal) {
-                                _transfer.value = progress.copy(currentFile = safeRel, filesDone = idx, bytesDone = received)
+                                _transfer.value = progress.copy(
+                                    currentFile = safeRel,
+                                    filesDone = idx,
+                                    bytesDone = received,
+                                    fileBytesDone = received - bytesDone,
+                                    fileBytesTotal = meta.size,
+                                )
                                 lastEmit = now
                             }
                         }

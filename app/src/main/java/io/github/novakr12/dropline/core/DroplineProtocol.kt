@@ -107,9 +107,13 @@ object DroplineProtocol {
         files: List<FileMeta>,
         totalBytes: Long,
         backup: Boolean = false,
+        batch: Batch? = null,
     ): JSONObject = JSONObject().apply {
         put("type", "file_offer")
         if (backup) put("backup", true)
+        if (batch != null) {
+            put("batch", JSONObject().put("number", batch.number).put("total", batch.total))
+        }
         put("transfer_id", transferId)
         put("total_bytes", totalBytes)
         val arr = JSONArray()

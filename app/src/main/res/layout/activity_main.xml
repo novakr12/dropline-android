@@ -37,6 +37,21 @@
                 android:text="Android"
                 android:textColor="@color/dl_muted"
                 android:textSize="12sp" />
+
+            <TextView
+                android:id="@+id/updateChip"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="6dp"
+                android:background="@drawable/bg_btn_primary"
+                android:clickable="true"
+                android:focusable="true"
+                android:paddingHorizontal="8dp"
+                android:paddingVertical="4dp"
+                android:textColor="@color/dl_on_accent"
+                android:textSize="11sp"
+                android:textStyle="bold"
+                android:visibility="gone" />
         </LinearLayout>
 
         <TextView
@@ -309,6 +324,10 @@
                     android:max="1000"
                     android:progressBackgroundTint="#22FFFFFF"
                     android:progressTint="@color/dl_accent" />
+
+                <include
+                    android:id="@+id/transferFile"
+                    layout="@layout/view_file_progress" />
 
                 <LinearLayout
                     android:id="@+id/transferActions"
@@ -628,6 +647,21 @@
                         android:textColor="@color/dl_muted"
                         android:textSize="12sp" />
 
+                    <ProgressBar
+                        android:id="@+id/backupBar"
+                        style="@android:style/Widget.ProgressBar.Horizontal"
+                        android:layout_width="match_parent"
+                        android:layout_height="6dp"
+                        android:layout_marginTop="8dp"
+                        android:max="1000"
+                        android:progressBackgroundTint="#22FFFFFF"
+                        android:progressTint="@color/dl_accent"
+                        android:visibility="gone" />
+
+                    <include
+                        android:id="@+id/backupFile"
+                        layout="@layout/view_file_progress" />
+
                     <TextView
                         android:id="@+id/btnPhotoFolders"
                         android:layout_width="wrap_content"
@@ -737,6 +771,15 @@
                         android:textColor="@color/dl_text"
                         android:textSize="12sp" />
 
+                    <CheckBox
+                        android:id="@+id/checkUpdates"
+                        android:layout_width="match_parent"
+                        android:layout_height="wrap_content"
+                        android:buttonTint="@color/dl_accent"
+                        android:text="Check for updates once a day"
+                        android:textColor="@color/dl_text"
+                        android:textSize="12sp" />
+
                     <TextView
                         android:id="@+id/btnSaveSettings"
                         android:layout_width="wrap_content"
@@ -814,7 +857,7 @@
             android:id="@+id/navDevices"
             android:layout_width="0dp"
             android:layout_height="match_parent"
-            android:layout_weight="1"
+            android:layout_weight="3"
             android:background="@drawable/bg_tab_pill"
             android:clickable="true"
             android:focusable="true"
@@ -828,7 +871,7 @@
             android:id="@+id/navActivity"
             android:layout_width="0dp"
             android:layout_height="match_parent"
-            android:layout_weight="1"
+            android:layout_weight="3"
             android:clickable="true"
             android:focusable="true"
             android:gravity="center"
@@ -840,7 +883,7 @@
             android:id="@+id/navPair"
             android:layout_width="0dp"
             android:layout_height="match_parent"
-            android:layout_weight="1"
+            android:layout_weight="5"
             android:clickable="true"
             android:focusable="true"
             android:gravity="center"

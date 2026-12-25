@@ -422,13 +422,11 @@ class DroplineApp : Application(), DroplineCallbacks {
             "Receiving from ${progress.peerName}"
         }
         val max = if (progress.bytesTotal > 0L) 100 else 0
-        val percent = if (max == 0) 0 else (progress.bytesDone * 100 / progress.bytesTotal).toInt().coerceIn(0, 100)
+        val percent = if (max == 0) 0 else (progress.fraction * 100).toInt().coerceIn(0, 100)
         val text = if (progress.currentFile == "Preparing…") {
             "Preparing…"
-        } else if (progress.filesTotal > 1) {
-            "${progress.filesDone + 1} of ${progress.filesTotal} · ${progress.currentFile} · $percent%"
         } else {
-            "${progress.currentFile} · $percent%"
+            "${progress.fileLabel} · $percent%"
         }
         showProgress(TRANSFER_NOTIF_ID, title, text, percent, max)
     }
@@ -438,7 +436,12 @@ class DroplineApp : Application(), DroplineCallbacks {
             cancelProgress(BACKUP_NOTIF_ID)
             return
         }
-        showProgress(BACKUP_NOTIF_ID, "Backing up photos", state.message, state.position, state.total)
+        val percent = (state.fraction * 100).toInt()
+        if (state.batch == null) {
+            showProgress(BACKUP_NOTIF_ID, "Backing up photos", state.message, 0, 0)
+        } else {
+            showProgress(BACKUP_NOTIF_ID, "Backing up photos", "${state.message} · $percent%", percent, 100)
+        }
     }
 
     private fun showProgress(id: Int, title: String, text: String, value: Int, max: Int) {

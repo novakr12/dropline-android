@@ -33,6 +33,7 @@ class PeerStorage(private val dir: File) {
                 autoAcceptPaired = obj.optBoolean("auto_accept_paired", true),
                 receiveInBackground = obj.optBoolean("receive_in_background", true),
                 photoFolders = obj.optJSONArray("photo_folders").toStringSet().ifEmpty { setOf(CAMERA_FOLDER) },
+                checkForUpdates = obj.optBoolean("check_for_updates", true),
             )
         } catch (_: Exception) {
             backUpDamaged(configFile)
@@ -47,6 +48,7 @@ class PeerStorage(private val dir: File) {
             put("auto_accept_paired", cfg.autoAcceptPaired)
             put("receive_in_background", cfg.receiveInBackground)
             put("photo_folders", JSONArray(cfg.photoFolders.toList()))
+            put("check_for_updates", cfg.checkForUpdates)
         }
         atomicWrite(configFile, obj.toString(2).toByteArray(StandardCharsets.UTF_8))
     }

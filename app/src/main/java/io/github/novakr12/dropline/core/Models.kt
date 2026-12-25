@@ -141,7 +141,26 @@ data class TransferProgress(
     val finished: Boolean,
     val error: String? = null,
     val saved: List<String> = emptyList(),
-)
+    val fileBytesDone: Long = 0L,
+    val fileBytesTotal: Long = 0L,
+) {
+    val fraction: Double
+        get() = if (finished && error == null) 1.0 else share(bytesDone, bytesTotal)
+
+    val fileLabel: String
+        get() {
+            val name = currentFile.substringAfterLast('/')
+            return if (filesTotal > 1) "(${filesDone + 1}/$filesTotal) $name" else name
+        }
+
+    val fileFraction: Double
+        get() = share(fileBytesDone, fileBytesTotal)
+}
+
+data class Batch(val number: Int, val total: Int)
+
+private fun share(done: Long, total: Long): Double =
+    if (total <= 0L) 0.0 else (done.toDouble() / total).coerceIn(0.0, 1.0)
 
 enum class ActivityKind(val label: String) {
     FILE_SENT("Sent"),
@@ -191,6 +210,7 @@ data class AppConfig(
     val autoAcceptPaired: Boolean = true,
     val receiveInBackground: Boolean = true,
     val photoFolders: Set<String> = setOf(CAMERA_FOLDER),
+    val checkForUpdates: Boolean = true,
 )
 
 data class NetworkIps(

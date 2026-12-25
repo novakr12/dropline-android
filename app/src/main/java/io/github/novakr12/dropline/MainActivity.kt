@@ -29,6 +29,7 @@ import androidx.lifecycle.lifecycleScope
 import androidx.lifecycle.repeatOnLifecycle
 import androidx.recyclerview.widget.LinearLayoutManager
 import androidx.recyclerview.widget.RecyclerView
+import io.github.novakr12.dropline.core.BackupState
 import io.github.novakr12.dropline.core.CAMERA_FOLDER
 import io.github.novakr12.dropline.core.DOWNLOADS_URL
 import io.github.novakr12.dropline.core.DiscoveredPeer
@@ -37,7 +38,9 @@ import io.github.novakr12.dropline.core.OsKind
 import io.github.novakr12.dropline.core.PairingInfo
 import io.github.novakr12.dropline.core.PendingKind
 import io.github.novakr12.dropline.core.TransferDirection
+import io.github.novakr12.dropline.core.TransferProgress
 import io.github.novakr12.dropline.core.choosePeer
+import io.github.novakr12.dropline.core.dailyUpdateCheck
 import io.github.novakr12.dropline.core.detectNetworkIps
 import io.github.novakr12.dropline.core.fetchLatestRelease
 import io.github.novakr12.dropline.core.formatBytes
@@ -53,6 +56,7 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import java.io.File
 
 class MainActivity : AppCompatActivity() {
     private val app get() = application as DroplineApp
@@ -89,6 +93,7 @@ class MainActivity : AppCompatActivity() {
     private lateinit var transferTitle: TextView
     private lateinit var transferBytes: TextView
     private lateinit var transferBar: ProgressBar
+    private lateinit var transferFile: View
     private lateinit var transferActions: View
     private lateinit var btnOpenReceived: TextView
     private lateinit var btnOpenReceivedFolder: TextView
@@ -101,6 +106,8 @@ class MainActivity : AppCompatActivity() {
     private lateinit var btnPhotoFolders: TextView
     private lateinit var btnBackupAgain: View
     private lateinit var backupStatus: TextView
+    private lateinit var backupBar: ProgressBar
+    private lateinit var backupFile: View
     private lateinit var tabDevices: View
     private lateinit var tabActivity: View
     private lateinit var tabPair: View
@@ -203,6 +210,7 @@ class MainActivity : AppCompatActivity() {
         transferTitle = findViewById(R.id.transferTitle)
         transferBytes = findViewById(R.id.transferBytes)
         transferBar = findViewById(R.id.transferBar)
+        transferFile = findViewById(R.id.transferFile)
         transferActions = findViewById(R.id.transferActions)
         btnOpenReceived = findViewById(R.id.btnOpenReceived)
         btnOpenReceivedFolder = findViewById(R.id.btnOpenReceivedFolder)
@@ -215,6 +223,8 @@ class MainActivity : AppCompatActivity() {
         btnPhotoFolders = findViewById(R.id.btnPhotoFolders)
         btnBackupAgain = findViewById(R.id.btnBackupAgain)
         backupStatus = findViewById(R.id.backupStatus)
+        backupBar = findViewById(R.id.backupBar)
+        backupFile = findViewById(R.id.backupFile)
         tabDevices = findViewById(R.id.tabDevices)
         tabActivity = findViewById(R.id.tabActivity)
         tabPair = findViewById(R.id.tabPair)
@@ -347,12 +357,14 @@ class MainActivity : AppCompatActivity() {
         val portInput = findViewById<EditText>(R.id.settingPort)
         val autoAcceptCheck = findViewById<CheckBox>(R.id.checkAutoAccept)
         val bgCheck = findViewById<CheckBox>(R.id.checkBackground)
+        val updatesCheck = findViewById<CheckBox>(R.id.checkUpdates)
 
         val initialCfg = engine.config.value
         nameInput.setText(initialCfg.deviceName)
         portInput.setText(initialCfg.port.toString())
         autoAcceptCheck.isChecked = initialCfg.autoAcceptPaired
         bgCheck.isChecked = initialCfg.receiveInBackground
+        updatesCheck.isChecked = initialCfg.checkForUpdates
 
         findViewById<View>(R.id.btnSaveSettings).setOnClickListener {
             val updated = engine.config.value.copy(
@@ -361,6 +373,7 @@ class MainActivity : AppCompatActivity() {
                     ?: DroplineConstants.DEFAULT_PORT,
                 autoAcceptPaired = autoAcceptCheck.isChecked,
                 receiveInBackground = bgCheck.isChecked,
+                checkForUpdates = updatesCheck.isChecked,
             )
             val nameChanged = engine.updateConfig(updated)
             if (nameChanged) app.nsd.restart()
@@ -387,6 +400,7 @@ class MainActivity : AppCompatActivity() {
             app.startReceiverService()
         }
         refreshNetwork()
+        checkForUpdatesDaily()
     }
 
     override fun onStop() {
@@ -495,38 +509,7 @@ class MainActivity : AppCompatActivity() {
                     }
                 }
                 launch {
-                    engine.transfer.collect { prog ->
-                        if (prog == null) {
-                            transferCard.visibility = View.GONE
-                        } else {
-                            transferCard.visibility = View.VISIBLE
-                            val dir = if (prog.direction == TransferDirection.SEND) "Sending" else "Receiving"
-                            transferTitle.text = when {
-                                prog.error != null -> "Failed: ${prog.error}"
-                                prog.finished -> "$dir complete · ${prog.peerName}"
-                                prog.currentFile == "Preparing…" -> "Preparing…"
-                                else -> "$dir ${prog.currentFile}"
-                            }
-                            transferBytes.text = "${formatBytes(prog.bytesDone)} / ${formatBytes(prog.bytesTotal)}"
-                            val ratio = if (prog.bytesTotal == 0L) {
-                                if (prog.finished) 1000 else 0
-                            } else {
-                                ((prog.bytesDone.toDouble() / prog.bytesTotal) * 1000.0).toInt().coerceIn(0, 1000)
-                            }
-                            transferBar.progress = ratio
-                            btnDismissTransfer.visibility = if (prog.finished) View.VISIBLE else View.GONE
-                            transferActions.visibility = if (prog.saved.isNotEmpty()) View.VISIBLE else View.GONE
-                            btnOpenReceived.visibility = if (prog.saved.size == 1) View.VISIBLE else View.GONE
-                            btnOpenReceived.setOnClickListener {
-                                prog.saved.firstOrNull()?.let { location ->
-                                    openReceivedFile(location)?.let { showToast(it, true) }
-                                }
-                            }
-                            btnOpenReceivedFolder.setOnClickListener {
-                                openReceivedFolder()?.let { showToast(it, true) }
-                            }
-                        }
-                    }
+                    engine.transfer.collect { prog -> showTransfer(prog) }
                 }
                 launch {
                     engine.config.collect { cfg ->
@@ -534,18 +517,87 @@ class MainActivity : AppCompatActivity() {
                     }
                 }
                 launch {
-                    app.photoBackup.state.collect { state ->
-                        btnBackup.text = if (state?.running == true) "Stop" else "Back up now"
-                        btnBackupAgain.visibility = if (state?.running == true) View.GONE else View.VISIBLE
-                        btnPhotoFolders.visibility = if (state?.running == true) View.GONE else View.VISIBLE
-                        if (state != null) backupStatus.text = state.message
-                    }
+                    app.photoBackup.state.collect { state -> showBackup(state) }
                 }
                 launch {
                     engine.notices.collect { msg -> showToast(msg, false) }
                 }
             }
         }
+    }
+
+    internal fun showTransfer(prog: TransferProgress?) {
+        if (prog == null) {
+            transferCard.visibility = View.GONE
+            return
+        }
+        transferCard.visibility = View.VISIBLE
+        val dir = if (prog.direction == TransferDirection.SEND) "Sending" else "Receiving"
+        val several = prog.filesTotal > 1
+        transferTitle.text = when {
+            prog.error != null -> "Failed: ${prog.error}"
+            prog.finished -> "$dir complete · ${prog.peerName}"
+            prog.currentFile == "Preparing…" -> "Preparing…"
+            several && prog.direction == TransferDirection.SEND -> "Sending ${prog.filesTotal} files to ${prog.peerName}"
+            several -> "Receiving ${prog.filesTotal} files from ${prog.peerName}"
+            else -> "$dir ${prog.fileLabel}"
+        }
+        transferBytes.text = if (several) {
+            "${(prog.fraction * 100).toInt()}%"
+        } else {
+            "${formatBytes(prog.bytesDone)} / ${formatBytes(prog.bytesTotal)}"
+        }
+        transferBar.progress = (prog.fraction * 1000).toInt()
+        val file = prog.takeIf { several && !it.finished && it.fileBytesTotal > 0L }
+        showFileProgress(transferFile, file?.fileLabel, file)
+        btnDismissTransfer.visibility = if (prog.finished) View.VISIBLE else View.GONE
+        transferActions.visibility = if (prog.saved.isNotEmpty()) View.VISIBLE else View.GONE
+        btnOpenReceived.visibility = if (prog.saved.size == 1) View.VISIBLE else View.GONE
+        btnOpenReceived.setOnClickListener {
+            prog.saved.firstOrNull()?.let { location ->
+                openReceivedFile(location)?.let { showToast(it, true) }
+            }
+        }
+        btnOpenReceivedFolder.setOnClickListener {
+            openReceivedFolder()?.let { showToast(it, true) }
+        }
+    }
+
+    internal fun showBackup(state: BackupState?) {
+        val running = state?.running == true
+        btnBackup.text = if (running) "Stop" else "Back up now"
+        btnBackupAgain.visibility = if (running) View.GONE else View.VISIBLE
+        btnPhotoFolders.visibility = if (running) View.GONE else View.VISIBLE
+        val batch = state?.takeIf { it.running }?.batch
+        if (state != null) {
+            backupStatus.text = if (batch != null) {
+                "Backing up · ${(state.fraction * 100).toInt()}%"
+            } else {
+                state.message
+            }
+        }
+        backupBar.visibility = if (batch != null) View.VISIBLE else View.GONE
+        backupBar.progress = ((state?.fraction ?: 0.0) * 1000).toInt()
+        showFileProgress(backupFile, state?.message?.takeIf { batch != null }, state?.photo)
+    }
+
+    private fun showFileProgress(group: View, label: String?, progress: TransferProgress?) {
+        if (label == null) {
+            group.visibility = View.GONE
+            return
+        }
+        group.visibility = View.VISIBLE
+        val labelView = group.findViewById<TextView>(R.id.fileLabel)
+        val bytesView = group.findViewById<TextView>(R.id.fileBytes)
+        val bar = group.findViewById<ProgressBar>(R.id.fileBar)
+        labelView.text = label
+        val total = progress?.fileBytesTotal ?: 0L
+        bytesView.text = if (progress != null && total > 0L) {
+            "${formatBytes(progress.fileBytesDone)} / ${formatBytes(total)}"
+        } else {
+            ""
+        }
+        bar.progress = ((progress?.fileFraction ?: 0.0) * 1000).toInt()
     }
 
     private fun chooseBackupComputer(everything: Boolean) {
@@ -777,16 +829,7 @@ class MainActivity : AppCompatActivity() {
                 button.alpha = 1f
                 val latest = result.getOrNull()
                 if (latest != null) {
-                    status.text = "Dropline v$current · $latest is out."
-                    button.text = "Download"
-                    val padLeft = button.paddingLeft
-                    val padTop = button.paddingTop
-                    val padRight = button.paddingRight
-                    val padBottom = button.paddingBottom
-                    button.setBackgroundResource(R.drawable.bg_btn_primary)
-                    button.setPadding(padLeft, padTop, padRight, padBottom)
-                    button.setTextColor(ContextCompat.getColor(this@MainActivity, R.color.dl_on_accent))
-                    button.setOnClickListener { openDownloads() }
+                    showUpdate(latest)
                 } else if (result.isSuccess) {
                     status.text = "Dropline v$current · You're up to date."
                     button.text = "Check for updates"
@@ -795,6 +838,36 @@ class MainActivity : AppCompatActivity() {
                     button.text = "Check for updates"
                 }
             }
+        }
+    }
+
+    private fun showUpdate(latest: String) {
+        val status = findViewById<TextView>(R.id.versionStatus)
+        val button = findViewById<TextView>(R.id.btnUpdate)
+        val current = BuildConfig.VERSION_NAME
+        status.text = "Dropline v$current · $latest is out."
+        button.text = "Download"
+        val padLeft = button.paddingLeft
+        val padTop = button.paddingTop
+        val padRight = button.paddingRight
+        val padBottom = button.paddingBottom
+        button.setBackgroundResource(R.drawable.bg_btn_primary)
+        button.setPadding(padLeft, padTop, padRight, padBottom)
+        button.setTextColor(ContextCompat.getColor(this@MainActivity, R.color.dl_on_accent))
+        button.setOnClickListener { openDownloads() }
+        val chip = findViewById<TextView>(R.id.updateChip)
+        chip.text = "v$latest is out"
+        chip.visibility = View.VISIBLE
+        chip.setOnClickListener { openDownloads() }
+    }
+
+    private fun checkForUpdatesDaily() {
+        if (!engine.config.value.checkForUpdates) return
+        lifecycleScope.launch {
+            val latest = withContext(Dispatchers.IO) {
+                dailyUpdateCheck(File(filesDir, "update-check"), BuildConfig.VERSION_NAME)
+            }
+            if (latest != null) showUpdate(latest)
         }
     }
 
