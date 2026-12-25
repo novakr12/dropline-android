@@ -95,6 +95,8 @@ class PeerAdapter(
 
 class ActivityAdapter(
     private val onCopy: (String) -> Unit,
+    private val onOpen: (String) -> Unit,
+    private val onOpenFolder: () -> Unit,
 ) : ListAdapter<ActivityItem, ActivityAdapter.Holder>(ActivityDiff) {
 
     fun submit(list: List<ActivityItem>) {
@@ -121,6 +123,12 @@ class ActivityAdapter(
         )
         holder.copy.visibility = if (copyable) View.VISIBLE else View.GONE
         holder.copy.setOnClickListener { onCopy(item.summary) }
+
+        val received = item.kind == ActivityKind.FILE_RECEIVED && item.locations.isNotEmpty()
+        holder.openRow.visibility = if (received) View.VISIBLE else View.GONE
+        holder.open.visibility = if (item.locations.size == 1) View.VISIBLE else View.GONE
+        holder.open.setOnClickListener { item.locations.firstOrNull()?.let(onOpen) }
+        holder.folder.setOnClickListener { onOpenFolder() }
     }
 
     class Holder(v: View) : RecyclerView.ViewHolder(v) {
@@ -129,6 +137,9 @@ class ActivityAdapter(
         val detail: TextView = v.findViewById(R.id.actDetail)
         val summary: TextView = v.findViewById(R.id.actSummary)
         val copy: TextView = v.findViewById(R.id.actCopy)
+        val openRow: View = v.findViewById(R.id.actOpenRow)
+        val open: TextView = v.findViewById(R.id.actOpen)
+        val folder: TextView = v.findViewById(R.id.actFolder)
     }
 
     private object ActivityDiff : DiffUtil.ItemCallback<ActivityItem>() {

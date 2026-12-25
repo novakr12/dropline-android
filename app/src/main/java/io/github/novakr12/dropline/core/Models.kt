@@ -138,6 +138,7 @@ data class TransferProgress(
     val bytesTotal: Long,
     val finished: Boolean,
     val error: String? = null,
+    val saved: List<String> = emptyList(),
 )
 
 enum class ActivityKind(val label: String) {
@@ -159,7 +160,7 @@ data class ActivityItem(
     val kind: ActivityKind,
     val summary: String,
     val detail: String,
-    val location: String? = null,
+    val locations: List<String> = emptyList(),
 )
 
 sealed class PendingKind {

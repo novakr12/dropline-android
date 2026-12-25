@@ -42,6 +42,8 @@ import io.github.novakr12.dropline.core.validateOpenUrl
 import io.github.novakr12.dropline.ui.ActivityAdapter
 import io.github.novakr12.dropline.ui.PeerAdapter
 import io.github.novakr12.dropline.ui.generateQrBitmap
+import io.github.novakr12.dropline.ui.openReceivedFile
+import io.github.novakr12.dropline.ui.openReceivedFolder
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
@@ -82,6 +84,9 @@ class MainActivity : AppCompatActivity() {
     private lateinit var transferTitle: TextView
     private lateinit var transferBytes: TextView
     private lateinit var transferBar: ProgressBar
+    private lateinit var transferActions: View
+    private lateinit var btnOpenReceived: TextView
+    private lateinit var btnOpenReceivedFolder: TextView
     private lateinit var btnDismissTransfer: View
     private lateinit var localFpText: TextView
     private lateinit var localIpsText: TextView
@@ -182,6 +187,9 @@ class MainActivity : AppCompatActivity() {
         transferTitle = findViewById(R.id.transferTitle)
         transferBytes = findViewById(R.id.transferBytes)
         transferBar = findViewById(R.id.transferBar)
+        transferActions = findViewById(R.id.transferActions)
+        btnOpenReceived = findViewById(R.id.btnOpenReceived)
+        btnOpenReceivedFolder = findViewById(R.id.btnOpenReceivedFolder)
         btnDismissTransfer = findViewById(R.id.btnDismissTransfer)
         localFpText = findViewById(R.id.localFpText)
         localIpsText = findViewById(R.id.localIpsText)
@@ -219,7 +227,15 @@ class MainActivity : AppCompatActivity() {
         peersRecycler.layoutManager = LinearLayoutManager(this)
         peersRecycler.adapter = peerAdapter
 
-        activityAdapter = ActivityAdapter(onCopy = { copyText(it, "Copied") })
+        activityAdapter = ActivityAdapter(
+            onCopy = { copyText(it, "Copied") },
+            onOpen = { location ->
+                openReceivedFile(location)?.let { showToast(it, true) }
+            },
+            onOpenFolder = {
+                openReceivedFolder()?.let { showToast(it, true) }
+            },
+        )
         activityRecycler.layoutManager = LinearLayoutManager(this)
         activityRecycler.adapter = activityAdapter
 
@@ -478,6 +494,16 @@ class MainActivity : AppCompatActivity() {
                             }
                             transferBar.progress = ratio
                             btnDismissTransfer.visibility = if (prog.finished) View.VISIBLE else View.GONE
+                            transferActions.visibility = if (prog.saved.isNotEmpty()) View.VISIBLE else View.GONE
+                            btnOpenReceived.visibility = if (prog.saved.size == 1) View.VISIBLE else View.GONE
+                            btnOpenReceived.setOnClickListener {
+                                prog.saved.firstOrNull()?.let { location ->
+                                    openReceivedFile(location)?.let { showToast(it, true) }
+                                }
+                            }
+                            btnOpenReceivedFolder.setOnClickListener {
+                                openReceivedFolder()?.let { showToast(it, true) }
+                            }
                         }
                     }
                 }

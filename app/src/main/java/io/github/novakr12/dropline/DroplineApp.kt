@@ -295,9 +295,32 @@ class DroplineApp : Application(), DroplineCallbacks {
         postNotification("Note from $peerName", text, copyText = text)
     }
 
-    override fun onFileReceived(peerName: String, summary: String, location: String?) {
+    override fun onFileReceived(peerName: String, summary: String, locations: List<String>) {
         val id = notifIds.getAndIncrement()
-        postNotification("From $peerName", summary, pendingIntent = openAppIntent(id), forcedId = id)
+        val actions = buildList {
+            if (locations.size == 1) add("Open" to openReceivedIntent(id + 20_000, locations.first()))
+            if (locations.isNotEmpty()) add("Open Folder" to openReceivedIntent(id + 30_000, null))
+        }
+        postNotification(
+            "From $peerName",
+            summary,
+            pendingIntent = openAppIntent(id),
+            forcedId = id,
+            actions = actions,
+        )
+    }
+
+    private fun openReceivedIntent(requestCode: Int, location: String?): PendingIntent {
+        val intent = Intent(this, OpenReceivedActivity::class.java).apply {
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            if (location != null) putExtra(OpenReceivedActivity.EXTRA_LOCATION, location)
+        }
+        return PendingIntent.getActivity(
+            this,
+            requestCode,
+            intent,
+            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
+        )
     }
 
     private fun openAppIntent(id: Int): PendingIntent {
@@ -369,6 +392,7 @@ class DroplineApp : Application(), DroplineCallbacks {
         pendingIntent: PendingIntent? = null,
         copyText: String? = null,
         forcedId: Int? = null,
+        actions: List<Pair<String, PendingIntent>> = emptyList(),
     ) {
         val id = forcedId ?: notifIds.getAndIncrement()
         val builder = NotificationCompat.Builder(this, CHANNEL_EVENTS)
@@ -389,6 +413,7 @@ class DroplineApp : Application(), DroplineCallbacks {
             )
             builder.addAction(0, "Copy", copyPi)
         }
+        for ((label, intent) in actions) builder.addAction(0, label, intent)
         try {
             val mgr = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
             mgr.notify(id, builder.build())

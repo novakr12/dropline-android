@@ -1,5 +1,6 @@
 package io.github.novakr12.dropline
 
+import io.github.novakr12.dropline.core.ActivityKind
 import io.github.novakr12.dropline.core.BackupItem
 import io.github.novakr12.dropline.core.DroplineCallbacks
 import io.github.novakr12.dropline.core.DroplineConstants
@@ -84,7 +85,7 @@ class TransferTest {
             override fun onClipboardText(peerName: String, text: String) = Unit
             override fun onOpenUrl(peerName: String, url: String) = Unit
             override fun onNote(peerName: String, text: String) = Unit
-            override fun onFileReceived(peerName: String, summary: String, location: String?) = Unit
+            override fun onFileReceived(peerName: String, summary: String, locations: List<String>) = Unit
             override fun onPaired(peerName: String) = Unit
         },
         bindHost = host,
@@ -526,5 +527,26 @@ class TransferTest {
         )
 
         assertEquals(List(3) { "Pair with this device first" }, results.map { it.exceptionOrNull()?.message })
+    }
+
+    @Test
+    fun everyReceivedFileOfATransferIsOfferedToOpen() = runBlocking {
+        pair()
+        val computer = receiver.identity.fingerprint
+        for ((names, count) in listOf(listOf("one.txt") to 1, listOf("two.txt", "three.txt") to 2)) {
+            val sent = names.map { name -> OutgoingFile(name) { name.byteInputStream() } }
+            val saved = sender.sendFiles(computer, sent)
+
+            val item = withTimeout(10_000L) {
+                receiver.activity.first { list ->
+                    list.firstOrNull { it.kind == ActivityKind.FILE_RECEIVED }?.locations?.size == count
+                }.first { it.kind == ActivityKind.FILE_RECEIVED }
+            }
+
+            assertEquals(names.map { File(downloads, it).absolutePath }, item.locations)
+            assertEquals(saved, item.locations)
+            assertTrue(item.locations.all { File(it).isFile })
+            assertEquals(item.locations, receiver.transfer.value?.saved)
+        }
     }
 }

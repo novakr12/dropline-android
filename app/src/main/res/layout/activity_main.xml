@@ -309,6 +309,43 @@
                     android:max="1000"
                     android:progressBackgroundTint="#22FFFFFF"
                     android:progressTint="@color/dl_accent" />
+
+                <LinearLayout
+                    android:id="@+id/transferActions"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="8dp"
+                    android:gravity="end"
+                    android:orientation="horizontal"
+                    android:visibility="gone">
+
+                    <TextView
+                        android:id="@+id/btnOpenReceived"
+                        android:layout_width="wrap_content"
+                        android:layout_height="wrap_content"
+                        android:background="@drawable/bg_btn_subtle"
+                        android:clickable="true"
+                        android:focusable="true"
+                        android:paddingHorizontal="9dp"
+                        android:paddingVertical="5dp"
+                        android:text="Open"
+                        android:textColor="@color/dl_text"
+                        android:textSize="11sp" />
+
+                    <TextView
+                        android:id="@+id/btnOpenReceivedFolder"
+                        android:layout_width="wrap_content"
+                        android:layout_height="wrap_content"
+                        android:layout_marginStart="8dp"
+                        android:background="@drawable/bg_btn_subtle"
+                        android:clickable="true"
+                        android:focusable="true"
+                        android:paddingHorizontal="9dp"
+                        android:paddingVertical="5dp"
+                        android:text="Open Folder"
+                        android:textColor="@color/dl_text"
+                        android:textSize="11sp" />
+                </LinearLayout>
             </LinearLayout>
 
             <!-- Quick push bar -->

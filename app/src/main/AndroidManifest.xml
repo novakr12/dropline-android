@@ -104,6 +104,24 @@
             android:noHistory="true"
             android:theme="@style/Theme.Dropline.Transparent" />
 
+        <activity
+            android:name=".OpenReceivedActivity"
+            android:excludeFromRecents="true"
+            android:exported="false"
+            android:noHistory="true"
+            android:taskAffinity=""
+            android:theme="@style/Theme.Dropline.Transparent" />
+
+        <provider
+            android:name="androidx.core.content.FileProvider"
+            android:authorities="${applicationId}.files"
+            android:exported="false"
+            android:grantUriPermissions="true">
+            <meta-data
+                android:name="android.support.FILE_PROVIDER_PATHS"
+                android:resource="@xml/received_files" />
+        </provider>
+
         <service
             android:name=".SendClipboardTileService"
             android:exported="true"

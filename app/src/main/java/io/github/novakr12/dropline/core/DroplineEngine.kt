@@ -52,7 +52,7 @@ interface DroplineCallbacks {
     fun onClipboardText(peerName: String, text: String)
     fun onOpenUrl(peerName: String, url: String)
     fun onNote(peerName: String, text: String)
-    fun onFileReceived(peerName: String, summary: String, location: String?)
+    fun onFileReceived(peerName: String, summary: String, locations: List<String>)
     fun onPaired(peerName: String)
 }
 
@@ -839,10 +839,11 @@ class DroplineEngine(
                 filesDone = files.size,
                 bytesDone = files.sumOf { it.size },
                 finished = true,
+                saved = saved,
             )
             val summary = if (files.size == 1) files[0].relPath else "${files.size} files"
-            emitActivity(peerName, ActivityKind.FILE_RECEIVED, summary, formatBytes(totalBytes), saved.firstOrNull())
-            callbacks.onFileReceived(peerName, summary, saved.firstOrNull())
+            emitActivity(peerName, ActivityKind.FILE_RECEIVED, summary, formatBytes(totalBytes), saved)
+            callbacks.onFileReceived(peerName, summary, saved)
         }
 
         private fun receiveFiles(files: List<FileMeta>, progress: TransferProgress): List<String>? {
@@ -1041,7 +1042,7 @@ class DroplineEngine(
         kind: ActivityKind,
         summary: String,
         detail: String,
-        location: String? = null,
+        locations: List<String> = emptyList(),
     ) {
         val item = ActivityItem(
             id = nextId.getAndIncrement(),
@@ -1050,7 +1051,7 @@ class DroplineEngine(
             kind = kind,
             summary = summary,
             detail = detail,
-            location = location,
+            locations = locations,
         )
         _activity.update { (listOf(item) + it).take(120) }
     }

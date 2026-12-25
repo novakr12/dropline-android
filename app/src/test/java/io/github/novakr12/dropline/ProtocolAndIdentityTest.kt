@@ -253,7 +253,7 @@ class ProtocolAndIdentityTest {
                 noteReceived.complete(text)
             }
 
-            override fun onFileReceived(peerName: String, summary: String, location: String?) {}
+            override fun onFileReceived(peerName: String, summary: String, locations: List<String>) {}
             override fun onPaired(peerName: String) {}
         }
 
@@ -265,7 +265,7 @@ class ProtocolAndIdentityTest {
             override fun onClipboardText(peerName: String, text: String) {}
             override fun onOpenUrl(peerName: String, url: String) {}
             override fun onNote(peerName: String, text: String) {}
-            override fun onFileReceived(peerName: String, summary: String, location: String?) {}
+            override fun onFileReceived(peerName: String, summary: String, locations: List<String>) {}
             override fun onPaired(peerName: String) {}
         }
 
