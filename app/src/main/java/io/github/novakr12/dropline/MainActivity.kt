@@ -1,6 +1,7 @@
 package io.github.novakr12.dropline
 
 import android.Manifest
+import android.content.ActivityNotFoundException
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
@@ -28,6 +29,7 @@ import androidx.lifecycle.lifecycleScope
 import androidx.lifecycle.repeatOnLifecycle
 import androidx.recyclerview.widget.LinearLayoutManager
 import androidx.recyclerview.widget.RecyclerView
+import io.github.novakr12.dropline.core.DOWNLOADS_URL
 import io.github.novakr12.dropline.core.DiscoveredPeer
 import io.github.novakr12.dropline.core.DroplineConstants
 import io.github.novakr12.dropline.core.OsKind
@@ -36,7 +38,9 @@ import io.github.novakr12.dropline.core.PendingKind
 import io.github.novakr12.dropline.core.TransferDirection
 import io.github.novakr12.dropline.core.choosePeer
 import io.github.novakr12.dropline.core.detectNetworkIps
+import io.github.novakr12.dropline.core.fetchLatestRelease
 import io.github.novakr12.dropline.core.formatBytes
+import io.github.novakr12.dropline.core.newerRelease
 import io.github.novakr12.dropline.core.shortFingerprint
 import io.github.novakr12.dropline.core.validateOpenUrl
 import io.github.novakr12.dropline.ui.ActivityAdapter
@@ -321,6 +325,7 @@ class MainActivity : AppCompatActivity() {
             if (app.photoBackup.state.value?.running == true) app.stopPhotoBackup() else chooseBackupComputer(false)
         }
         btnBackupAgain.setOnClickListener { chooseBackupComputer(true) }
+        setUpUpdateCheck()
 
         val nameInput = findViewById<EditText>(R.id.settingName)
         val portInput = findViewById<EditText>(R.id.settingPort)
@@ -676,6 +681,52 @@ class MainActivity : AppCompatActivity() {
         val cm = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
         cm.setPrimaryClip(ClipData.newPlainText("Dropline", value))
         showToast(msg, false)
+    }
+
+    private fun setUpUpdateCheck() {
+        val status = findViewById<TextView>(R.id.versionStatus)
+        val button = findViewById<TextView>(R.id.btnUpdate)
+        val current = BuildConfig.VERSION_NAME
+        status.text = "Dropline v$current"
+        button.setOnClickListener {
+            lifecycleScope.launch {
+                button.isEnabled = false
+                button.alpha = 0.55f
+                button.text = "Checking…"
+                val result = withContext(Dispatchers.IO) {
+                    runCatching { newerRelease(current, fetchLatestRelease()) }
+                }
+                button.isEnabled = true
+                button.alpha = 1f
+                val latest = result.getOrNull()
+                if (latest != null) {
+                    status.text = "Dropline v$current · Version $latest is out."
+                    button.text = "Download"
+                    val padLeft = button.paddingLeft
+                    val padTop = button.paddingTop
+                    val padRight = button.paddingRight
+                    val padBottom = button.paddingBottom
+                    button.setBackgroundResource(R.drawable.bg_btn_primary)
+                    button.setPadding(padLeft, padTop, padRight, padBottom)
+                    button.setTextColor(ContextCompat.getColor(this@MainActivity, R.color.dl_on_accent))
+                    button.setOnClickListener { openDownloads() }
+                } else if (result.isSuccess) {
+                    status.text = "Dropline v$current · You're up to date."
+                    button.text = "Check for updates"
+                } else {
+                    status.text = "Dropline v$current · Couldn't check for updates."
+                    button.text = "Check for updates"
+                }
+            }
+        }
+    }
+
+    private fun openDownloads() {
+        try {
+            startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(DOWNLOADS_URL)))
+        } catch (_: ActivityNotFoundException) {
+            showToast("No browser found", true)
+        }
     }
 
     private fun showToast(msg: String, isError: Boolean) {
