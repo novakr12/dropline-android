@@ -8,7 +8,8 @@ Native Android companion app for [Dropline](https://github.com/novakr12/dropline
 - Android Share Sheet target (`Share → Dropline`) for files, links, and notes
 - Automatic LAN discovery (NSD `_dropline._tcp.`) with Tailscale fallback
 - Works over other VPNs such as WireGuard: pair once using the desktop's VPN address and Dropline remembers it
-- Photo backup: press **Back up now** to copy new camera photos and videos to a paired computer over Wi-Fi
+- Photo backup: press **Back up now** to copy new photos and videos to a paired computer over Wi-Fi. Only the camera folder by default, press **Folders** to add screenshots, WhatsApp and others
+- Progress notifications while sending, receiving and backing up
 - Background receiver foreground service saving files to `Downloads/Dropline`
 - Monochrome dark UI matching Dropline desktop
 

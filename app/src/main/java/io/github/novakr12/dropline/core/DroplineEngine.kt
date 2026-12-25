@@ -834,13 +834,13 @@ class DroplineEngine(
                 "", 0, files.size, 0L, totalBytes, finished = false,
             )
             val saved = receiveFiles(files, progress) ?: return
-            send(DroplineProtocol.fileComplete(transferId, true, saved))
             _transfer.value = progress.copy(
                 filesDone = files.size,
                 bytesDone = files.sumOf { it.size },
                 finished = true,
                 saved = saved,
             )
+            send(DroplineProtocol.fileComplete(transferId, true, saved))
             val summary = if (files.size == 1) files[0].relPath else "${files.size} files"
             emitActivity(peerName, ActivityKind.FILE_RECEIVED, summary, formatBytes(totalBytes), saved)
             callbacks.onFileReceived(peerName, summary, saved)

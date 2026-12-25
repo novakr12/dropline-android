@@ -29,6 +29,7 @@ import androidx.lifecycle.lifecycleScope
 import androidx.lifecycle.repeatOnLifecycle
 import androidx.recyclerview.widget.LinearLayoutManager
 import androidx.recyclerview.widget.RecyclerView
+import io.github.novakr12.dropline.core.CAMERA_FOLDER
 import io.github.novakr12.dropline.core.DOWNLOADS_URL
 import io.github.novakr12.dropline.core.DiscoveredPeer
 import io.github.novakr12.dropline.core.DroplineConstants
@@ -97,6 +98,7 @@ class MainActivity : AppCompatActivity() {
     private lateinit var localQrImage: ImageView
     private lateinit var toastBar: TextView
     private lateinit var btnBackup: TextView
+    private lateinit var btnPhotoFolders: TextView
     private lateinit var btnBackupAgain: View
     private lateinit var backupStatus: TextView
     private lateinit var tabDevices: View
@@ -126,6 +128,16 @@ class MainActivity : AppCompatActivity() {
     private val photoPermLauncher = registerForActivityResult(
         ActivityResultContracts.RequestMultiplePermissions()
     ) { startBackupIfAllowed() }
+
+    private val folderPermLauncher = registerForActivityResult(
+        ActivityResultContracts.RequestMultiplePermissions()
+    ) {
+        if (canReadAllPhotos()) {
+            showPhotoFolderDialog()
+        } else {
+            showToast("Allow access to all photos and videos in Android settings", true)
+        }
+    }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -200,6 +212,7 @@ class MainActivity : AppCompatActivity() {
         localQrImage = findViewById(R.id.localQrImage)
         toastBar = findViewById(R.id.toastBar)
         btnBackup = findViewById(R.id.btnBackup)
+        btnPhotoFolders = findViewById(R.id.btnPhotoFolders)
         btnBackupAgain = findViewById(R.id.btnBackupAgain)
         backupStatus = findViewById(R.id.backupStatus)
         tabDevices = findViewById(R.id.tabDevices)
@@ -323,6 +336,9 @@ class MainActivity : AppCompatActivity() {
 
         btnBackup.setOnClickListener {
             if (app.photoBackup.state.value?.running == true) app.stopPhotoBackup() else chooseBackupComputer(false)
+        }
+        btnPhotoFolders.setOnClickListener {
+            if (canReadAllPhotos()) showPhotoFolderDialog() else folderPermLauncher.launch(photoPermissions)
         }
         btnBackupAgain.setOnClickListener { chooseBackupComputer(true) }
         setUpUpdateCheck()
@@ -513,9 +529,15 @@ class MainActivity : AppCompatActivity() {
                     }
                 }
                 launch {
+                    engine.config.collect { cfg ->
+                        btnPhotoFolders.text = photoFoldersLabel(cfg.photoFolders)
+                    }
+                }
+                launch {
                     app.photoBackup.state.collect { state ->
                         btnBackup.text = if (state?.running == true) "Stop" else "Back up now"
                         btnBackupAgain.visibility = if (state?.running == true) View.GONE else View.VISIBLE
+                        btnPhotoFolders.visibility = if (state?.running == true) View.GONE else View.VISIBLE
                         if (state != null) backupStatus.text = state.message
                     }
                 }
@@ -550,6 +572,61 @@ class MainActivity : AppCompatActivity() {
             app.startPhotoBackup(fp, backupEverything)
         } else {
             showToast("Allow access to all photos and videos in Android settings", true)
+        }
+    }
+
+    private fun photoFoldersLabel(folders: Set<String>): String = if (folders.size == 1) {
+        "Folders: ${photoFolderLabel(folders.first())}"
+    } else {
+        "Folders: ${folders.size} chosen"
+    }
+
+    private fun photoFolderLabel(folder: String) = folder.substringAfterLast('/').ifEmpty { "Phone storage" }
+
+    private fun showPhotoFolderDialog() {
+        lifecycleScope.launch {
+            btnPhotoFolders.isEnabled = false
+            val scan = runCatching { withContext(Dispatchers.IO) { countPhotoFolders() } }
+            btnPhotoFolders.isEnabled = true
+            val counts = scan.getOrElse {
+                showToast("Couldn't read your photo folders", true)
+                return@launch
+            }
+            val chosen = engine.config.value.photoFolders
+            val folders = (counts.keys + chosen + CAMERA_FOLDER)
+                .distinct()
+                .sortedWith(
+                    compareBy<String> { if (it == CAMERA_FOLDER) 0 else 1 }
+                        .thenByDescending { counts[it] ?: 0 }
+                        .thenBy { it }
+                )
+            val shared = folders.map { it.substringAfterLast('/') }
+                .groupingBy { it }
+                .eachCount()
+                .filterValues { it > 1 }
+                .keys
+            val labels = folders.map { folder ->
+                val label = if (folder in shared) folder else photoFolderLabel(folder)
+                "$label (${counts[folder] ?: 0})"
+            }
+            val ticked = chosen.toMutableSet()
+            AlertDialog.Builder(this@MainActivity)
+                .setTitle("Folders to back up")
+                .setMultiChoiceItems(
+                    labels.toTypedArray(),
+                    BooleanArray(folders.size) { folders[it] in chosen },
+                ) { _, which, isChecked ->
+                    if (isChecked) ticked.add(folders[which]) else ticked.remove(folders[which])
+                }
+                .setPositiveButton("Save") { _, _ ->
+                    if (ticked.isEmpty()) {
+                        showToast("Choose at least one folder", true)
+                    } else {
+                        engine.updateConfig(engine.config.value.copy(photoFolders = ticked.toSet()))
+                    }
+                }
+                .setNegativeButton("Cancel", null)
+                .show()
         }
     }
 

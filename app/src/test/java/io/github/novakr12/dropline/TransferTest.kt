@@ -1,7 +1,9 @@
 package io.github.novakr12.dropline
 
 import io.github.novakr12.dropline.core.ActivityKind
+import io.github.novakr12.dropline.core.AppConfig
 import io.github.novakr12.dropline.core.BackupItem
+import io.github.novakr12.dropline.core.CAMERA_FOLDER
 import io.github.novakr12.dropline.core.DroplineCallbacks
 import io.github.novakr12.dropline.core.DroplineConstants
 import io.github.novakr12.dropline.core.DroplineEngine
@@ -16,6 +18,7 @@ import io.github.novakr12.dropline.core.PeerEndpoint
 import io.github.novakr12.dropline.core.PeerStorage
 import io.github.novakr12.dropline.core.PhotoBackup
 import io.github.novakr12.dropline.core.ReceivedFileHandle
+import io.github.novakr12.dropline.core.photoFolder
 import io.github.novakr12.dropline.core.removeAbandonedParts
 import io.github.novakr12.dropline.core.reserveFile
 import io.github.novakr12.dropline.core.sha256Hex
@@ -548,5 +551,31 @@ class TransferTest {
             assertTrue(item.locations.all { File(it).isFile })
             assertEquals(item.locations, receiver.transfer.value?.saved)
         }
+    }
+
+    @Test
+    fun photosAreGroupedByTheirFolder() {
+        val folders = mapOf(
+            "/storage/emulated/0/DCIM/Camera/a.jpg" to CAMERA_FOLDER,
+            "/storage/emulated/0/DCIM/Camera/burst/a.jpg" to CAMERA_FOLDER,
+            "/storage/1A2B-3C4D/DCIM/camera/a.jpg" to CAMERA_FOLDER,
+            "/storage/emulated/0/OldPhone/DCIM/Camera/a.jpg" to CAMERA_FOLDER,
+            "/storage/emulated/0/DCIM/CameraX/a.jpg" to "DCIM/CameraX",
+            "/storage/emulated/0/Pictures/Instagram/a.jpg" to "Pictures/Instagram",
+            "/storage/emulated/0/a.jpg" to "",
+        )
+
+        assertEquals(folders, folders.mapValues { photoFolder(it.key) })
+    }
+
+    @Test
+    fun chosenPhotoFoldersAreRemembered() {
+        val storage = PeerStorage(File(root, "folders").apply { mkdirs() })
+        val chosen = setOf("Pictures/Instagram", "")
+        storage.saveConfig(AppConfig(photoFolders = chosen))
+        assertEquals(chosen, storage.loadConfig("Phone").photoFolders)
+
+        File(root, "folders/config.json").writeText("""{"device_name":"Phone"}""")
+        assertEquals(setOf(CAMERA_FOLDER), storage.loadConfig("Phone").photoFolders)
     }
 }

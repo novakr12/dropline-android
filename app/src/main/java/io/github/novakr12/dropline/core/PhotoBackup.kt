@@ -23,7 +23,16 @@ data class BackupItem(
 data class BackupState(
     val running: Boolean,
     val message: String,
+    val position: Int = 0,
+    val total: Int = 0,
 )
+
+private val STORAGE_ROOT = Regex("^/storage/(?:emulated/\\d+|[^/]+)/")
+
+fun photoFolder(path: String): String {
+    val folder = path.replaceFirst(STORAGE_ROOT, "").substringBeforeLast('/', "")
+    return if ("/$folder/".contains("/$CAMERA_FOLDER/", ignoreCase = true)) CAMERA_FOLDER else folder
+}
 
 private class UnreadableFileException(cause: Exception) : IOException(cause)
 
@@ -66,7 +75,7 @@ class PhotoBackup(
             for (item in remaining) {
                 blocked()?.let { error(it) }
                 try {
-                    sendWithRetries(peerFp, item, "${done + unreadable + 1} of $total")
+                    sendWithRetries(peerFp, item, done + unreadable + 1, total)
                     doneFile.appendText("${item.key}\n")
                     done++
                 } catch (_: UnreadableFileException) {
@@ -74,7 +83,7 @@ class PhotoBackup(
                 }
             }
             result = when {
-                total == 0 -> "No photos or videos found in your Camera folder"
+                total == 0 -> "No photos or videos found in the chosen folders"
                 unreadable > 0 -> "$done of $total backed up. $unreadable could not be read."
                 remaining.isEmpty() -> "Nothing new. All $total already sent."
                 else -> "All $total backed up. ${remaining.size} new."
@@ -92,7 +101,7 @@ class PhotoBackup(
         return result
     }
 
-    private suspend fun sendWithRetries(peerFp: String, item: BackupItem, position: String) {
+    private suspend fun sendWithRetries(peerFp: String, item: BackupItem, position: Int, total: Int) {
         val context = currentCoroutineContext()
         val name = item.relPath.substringAfterLast('/')
         val file = OutgoingFile(item.relPath) {
@@ -107,7 +116,12 @@ class PhotoBackup(
                 engine.sendFiles(peerFp, listOf(file), backup = true) { progress ->
                     context.ensureActive()
                     val percent = if (progress.bytesTotal > 0) progress.bytesDone * 100 / progress.bytesTotal else 0
-                    _state.value = BackupState(running = true, message = "$position · $name · $percent%")
+                    _state.value = BackupState(
+                        running = true,
+                        message = "$position of $total · $name · $percent%",
+                        position = position,
+                        total = total,
+                    )
                 }
                 return
             } catch (e: CancellationException) {

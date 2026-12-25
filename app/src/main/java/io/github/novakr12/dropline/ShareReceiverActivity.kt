@@ -10,6 +10,7 @@ import android.view.ViewGroup
 import android.widget.ProgressBar
 import android.widget.TextView
 import androidx.appcompat.app.AppCompatActivity
+import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.lifecycleScope
 import androidx.recyclerview.widget.LinearLayoutManager
 import androidx.recyclerview.widget.RecyclerView
@@ -94,7 +95,9 @@ class ShareReceiverActivity : AppCompatActivity() {
             val result = runCatching {
                 when {
                     sharedUris.isNotEmpty() -> {
-                        (application as DroplineApp).sendUris(peer.fingerprint, sharedUris)
+                        (application as DroplineApp).sendUris(peer.fingerprint, sharedUris) {
+                            lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)
+                        }
                         "Sent"
                     }
                     else -> {

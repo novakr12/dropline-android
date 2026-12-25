@@ -32,6 +32,7 @@ class PeerStorage(private val dir: File) {
                     ?: DroplineConstants.DEFAULT_PORT,
                 autoAcceptPaired = obj.optBoolean("auto_accept_paired", true),
                 receiveInBackground = obj.optBoolean("receive_in_background", true),
+                photoFolders = obj.optJSONArray("photo_folders").toStringSet().ifEmpty { setOf(CAMERA_FOLDER) },
             )
         } catch (_: Exception) {
             backUpDamaged(configFile)
@@ -45,6 +46,7 @@ class PeerStorage(private val dir: File) {
             put("port", cfg.port)
             put("auto_accept_paired", cfg.autoAcceptPaired)
             put("receive_in_background", cfg.receiveInBackground)
+            put("photo_folders", JSONArray(cfg.photoFolders.toList()))
         }
         atomicWrite(configFile, obj.toString(2).toByteArray(StandardCharsets.UTF_8))
     }
@@ -103,3 +105,6 @@ class PeerStorage(private val dir: File) {
         atomicWrite(peersFile, arr.toString(2).toByteArray(StandardCharsets.UTF_8))
     }
 }
+
+private fun JSONArray?.toStringSet(): Set<String> =
+    if (this == null) emptySet() else (0 until length()).mapTo(mutableSetOf()) { getString(it) }

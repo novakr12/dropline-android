@@ -18,6 +18,8 @@ object DroplineConstants {
     const val MAX_STORED_CLIPBOARD_BYTES = 800 * 1024
 }
 
+const val CAMERA_FOLDER = "DCIM/Camera"
+
 enum class OsKind(val wire: String, val label: String) {
     LINUX("linux", "Linux"),
     WINDOWS("windows", "Windows"),
@@ -188,6 +190,7 @@ data class AppConfig(
     val port: Int = DroplineConstants.DEFAULT_PORT,
     val autoAcceptPaired: Boolean = true,
     val receiveInBackground: Boolean = true,
+    val photoFolders: Set<String> = setOf(CAMERA_FOLDER),
 )
 
 data class NetworkIps(

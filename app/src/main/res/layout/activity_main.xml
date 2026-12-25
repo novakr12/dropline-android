@@ -624,8 +624,25 @@
                         android:layout_width="match_parent"
                         android:layout_height="wrap_content"
                         android:layout_marginTop="8dp"
-                        android:text="Copies camera photos and videos to your computer over Wi-Fi. Nothing is deleted."
+                        android:text="Copies photos and videos from the chosen folders to your computer over Wi-Fi. Nothing is deleted."
                         android:textColor="@color/dl_muted"
+                        android:textSize="12sp" />
+
+                    <TextView
+                        android:id="@+id/btnPhotoFolders"
+                        android:layout_width="wrap_content"
+                        android:layout_height="wrap_content"
+                        android:layout_marginTop="10dp"
+                        android:background="@drawable/bg_btn_subtle"
+                        android:clickable="true"
+                        android:ellipsize="end"
+                        android:focusable="true"
+                        android:gravity="center"
+                        android:maxLines="1"
+                        android:paddingHorizontal="14dp"
+                        android:paddingVertical="9dp"
+                        android:text="Folders: Camera"
+                        android:textColor="@color/dl_text"
                         android:textSize="12sp" />
 
                     <TextView

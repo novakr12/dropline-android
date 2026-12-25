@@ -21,6 +21,7 @@ import android.provider.MediaStore
 import android.widget.Toast
 import androidx.core.app.NotificationCompat
 import androidx.core.content.ContextCompat
+import io.github.novakr12.dropline.core.BackupState
 import io.github.novakr12.dropline.core.DroplineCallbacks
 import io.github.novakr12.dropline.core.DroplineEngine
 import io.github.novakr12.dropline.core.NsdDiscovery
@@ -29,15 +30,17 @@ import io.github.novakr12.dropline.core.PendingKind
 import io.github.novakr12.dropline.core.PendingRequest
 import io.github.novakr12.dropline.core.PhotoBackup
 import io.github.novakr12.dropline.core.ReceivedFileHandle
+import io.github.novakr12.dropline.core.TransferDirection
+import io.github.novakr12.dropline.core.TransferProgress
 import io.github.novakr12.dropline.core.removeAbandonedParts
 import io.github.novakr12.dropline.core.reserveFile
 import io.github.novakr12.dropline.ui.resolveDisplayName
-import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.async
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import java.io.File
 import java.io.FileOutputStream
@@ -75,6 +78,18 @@ class DroplineApp : Application(), DroplineCallbacks {
         photoBackup = PhotoBackup(engine, filesDir)
         appScope.launch { engine.pending.collect(::showWaitingRequests) }
         appScope.launch {
+            engine.transfer.collect {
+                showTransferProgress(it)
+                delay(PROGRESS_EVERY_MS)
+            }
+        }
+        appScope.launch {
+            photoBackup.state.collect {
+                showBackupProgress(it)
+                delay(PROGRESS_EVERY_MS)
+            }
+        }
+        appScope.launch {
             removeAbandonedParts(legacyDownloadDir())
             engine.start()
             nsd.start()
@@ -111,7 +126,7 @@ class DroplineApp : Application(), DroplineCallbacks {
                 if (everything) photoBackup.forget(peerFp)
                 val result = photoBackup.run(
                     peerFp,
-                    findItems = { findCameraPhotos(engine.config.value.deviceName) },
+                    findItems = { findPhotos(engine.config.value.deviceName, engine.config.value.photoFolders) },
                     blocked = {
                         stayAwake()
                         if (isOnWifi()) null else "connect to Wi-Fi to continue"
@@ -122,7 +137,11 @@ class DroplineApp : Application(), DroplineCallbacks {
         }
     }
 
-    suspend fun sendUris(peerFp: String, uris: List<Uri>): List<String> {
+    suspend fun sendUris(
+        peerFp: String,
+        uris: List<Uri>,
+        senderVisible: () -> Boolean = { windowVisible },
+    ): List<String> {
         uris.forEach { uri ->
             runCatching { grantUriPermission(packageName, uri, Intent.FLAG_GRANT_READ_URI_PERMISSION) }
         }
@@ -146,16 +165,12 @@ class DroplineApp : Application(), DroplineCallbacks {
                 }
             }
         }
-        try {
-            return sending.await()
-        } catch (e: CancellationException) {
-            appScope.launch {
-                val outcome = runCatching { sending.await() }
-                    .fold({ "Sent ${it.size} file(s)" }, { it.message ?: "Send failed" })
-                postNotification("Dropline", outcome)
-            }
-            throw e
+        appScope.launch {
+            val outcome = runCatching { sending.await() }
+                .fold({ "Sent ${it.size} file(s)" }, { it.message ?: "Send failed" })
+            if (!senderVisible()) postNotification("Dropline", outcome)
         }
+        return sending.await()
     }
 
     private suspend fun <T> keepAwake(tag: String, work: suspend (stayAwake: () -> Unit) -> T): T {
@@ -203,8 +218,14 @@ class DroplineApp : Application(), DroplineCallbacks {
             getString(R.string.notif_channel_events),
             NotificationManager.IMPORTANCE_DEFAULT,
         )
+        val progress = NotificationChannel(
+            CHANNEL_PROGRESS,
+            getString(R.string.notif_channel_progress),
+            NotificationManager.IMPORTANCE_LOW,
+        ).apply { setShowBadge(false) }
         mgr.createNotificationChannel(bg)
         mgr.createNotificationChannel(events)
+        mgr.createNotificationChannel(progress)
     }
 
     private fun legacyDownloadDir() = File(
@@ -386,6 +407,63 @@ class DroplineApp : Application(), DroplineCallbacks {
         }
     }
 
+    private fun showTransferProgress(progress: TransferProgress?) {
+        if (progress == null || progress.finished) {
+            cancelProgress(TRANSFER_NOTIF_ID)
+            val error = progress?.error
+            if (progress != null && error != null && progress.direction == TransferDirection.RECEIVE && !windowVisible) {
+                postNotification("Couldn't receive from ${progress.peerName}", error)
+            }
+            return
+        }
+        val title = if (progress.direction == TransferDirection.SEND) {
+            "Sending to ${progress.peerName}"
+        } else {
+            "Receiving from ${progress.peerName}"
+        }
+        val max = if (progress.bytesTotal > 0L) 100 else 0
+        val percent = if (max == 0) 0 else (progress.bytesDone * 100 / progress.bytesTotal).toInt().coerceIn(0, 100)
+        val text = if (progress.currentFile == "Preparing…") {
+            "Preparing…"
+        } else if (progress.filesTotal > 1) {
+            "${progress.filesDone + 1} of ${progress.filesTotal} · ${progress.currentFile} · $percent%"
+        } else {
+            "${progress.currentFile} · $percent%"
+        }
+        showProgress(TRANSFER_NOTIF_ID, title, text, percent, max)
+    }
+
+    private fun showBackupProgress(state: BackupState?) {
+        if (state == null || !state.running) {
+            cancelProgress(BACKUP_NOTIF_ID)
+            return
+        }
+        showProgress(BACKUP_NOTIF_ID, "Backing up photos", state.message, state.position, state.total)
+    }
+
+    private fun showProgress(id: Int, title: String, text: String, value: Int, max: Int) {
+        val notification = NotificationCompat.Builder(this, CHANNEL_PROGRESS)
+            .setSmallIcon(R.drawable.ic_notification)
+            .setContentTitle(title)
+            .setContentText(text)
+            .setOngoing(true)
+            .setOnlyAlertOnce(true)
+            .setSilent(true)
+            .setCategory(NotificationCompat.CATEGORY_PROGRESS)
+            .setContentIntent(openAppIntent(id))
+            .setProgress(max, value, max == 0)
+            .build()
+        try {
+            val mgr = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+            mgr.notify(id, notification)
+        } catch (_: SecurityException) {
+        }
+    }
+
+    private fun cancelProgress(id: Int) {
+        (getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager).cancel(id)
+    }
+
     private fun postNotification(
         title: String,
         body: String,
@@ -425,8 +503,12 @@ class DroplineApp : Application(), DroplineCallbacks {
         private const val WAKE_LOCK_MS = 30 * 60_000L
         private const val REQUEST_NOTIF_ID = 2
         private const val CLIPBOARD_NOTIF_ID = 3
+        private const val TRANSFER_NOTIF_ID = 4
+        private const val BACKUP_NOTIF_ID = 5
+        private const val PROGRESS_EVERY_MS = 500L
         private const val MAX_COPY_ACTION_CHARS = 100_000
         const val CHANNEL_BG = "dropline_bg"
         const val CHANNEL_EVENTS = "dropline_events"
+        const val CHANNEL_PROGRESS = "dropline_progress"
     }
 }
