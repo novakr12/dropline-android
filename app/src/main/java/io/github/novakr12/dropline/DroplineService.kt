@@ -30,12 +30,19 @@ class DroplineService : Service() {
             Intent(this, MainActivity::class.java),
             PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
         )
+        val sendPi = PendingIntent.getActivity(
+            this,
+            1,
+            SendClipboardActivity.intent(this),
+            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
+        )
         val notif = NotificationCompat.Builder(this, DroplineApp.CHANNEL_BG)
             .setSmallIcon(R.drawable.ic_notification)
             .setContentTitle("Dropline")
             .setContentText("Ready on port ${app.engine.listeningPort}")
             .setOngoing(true)
             .setContentIntent(openPi)
+            .addAction(R.drawable.ic_tile_clipboard, getString(R.string.action_send_clipboard), sendPi)
             .build()
 
         try {

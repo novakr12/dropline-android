@@ -17,6 +17,7 @@ import io.github.novakr12.dropline.core.ReceivedFileHandle
 import io.github.novakr12.dropline.core.TrustedPeer
 import io.github.novakr12.dropline.core.choosePeer
 import io.github.novakr12.dropline.core.parseHostPort
+import io.github.novakr12.dropline.core.previewLine
 import io.github.novakr12.dropline.core.sanitizeRelPath
 import io.github.novakr12.dropline.core.selectBestNetworkIps
 import io.github.novakr12.dropline.core.sha256Hex
@@ -138,6 +139,13 @@ class ProtocolAndIdentityTest {
         assertNull(sanitizeRelPath(""))
         assertEquals("docs/report.pdf", sanitizeRelPath("docs/report.pdf"))
         assertEquals("notes/todo.txt", sanitizeRelPath("notes\\todo.txt"))
+    }
+
+    @Test
+    fun previewSkipsBlankSpaceBeforeTheText() {
+        assertEquals("hello", previewLine("\n\n   \n  hello\nworld", 64))
+        assertEquals("", previewLine("  \n ", 64))
+        assertEquals("a".repeat(64), previewLine("a".repeat(70), 64))
     }
 
     @Test

@@ -32,6 +32,7 @@ import io.github.novakr12.dropline.core.PhotoBackup
 import io.github.novakr12.dropline.core.ReceivedFileHandle
 import io.github.novakr12.dropline.core.TransferDirection
 import io.github.novakr12.dropline.core.TransferProgress
+import io.github.novakr12.dropline.core.previewLine
 import io.github.novakr12.dropline.core.removeAbandonedParts
 import io.github.novakr12.dropline.core.reserveFile
 import io.github.novakr12.dropline.ui.resolveDisplayName
@@ -293,7 +294,7 @@ class DroplineApp : Application(), DroplineCallbacks {
                 cm.setPrimaryClip(ClipData.newPlainText("Dropline", text))
             } catch (_: Exception) {
             }
-            val preview = text.lineSequence().firstOrNull()?.take(80).orEmpty()
+            val preview = previewLine(text, 80)
             postNotification("Clipboard from $peerName", preview, copyText = text, forcedId = CLIPBOARD_NOTIF_ID)
         }
     }

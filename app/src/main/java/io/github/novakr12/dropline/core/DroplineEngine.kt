@@ -661,7 +661,7 @@ class DroplineEngine(
             it.write(bytes)
             it.flush()
         }
-        val preview = text.lineSequence().firstOrNull()?.trim()?.take(64).orEmpty()
+        val preview = previewLine(text, 64)
         emitActivity(peerName, ActivityKind.CLIPBOARD_SENT, preview, "via ${link.label}")
         link
     }
@@ -926,7 +926,7 @@ class DroplineEngine(
                     return
                 }
                 callbacks.onClipboardText(peer.name, text)
-                val preview = text.lineSequence().firstOrNull()?.trim()?.take(64).orEmpty()
+                val preview = previewLine(text, 64)
                 emitActivity(peer.name, ActivityKind.CLIPBOARD_RECEIVED, preview, "synced")
                 ack(true)
             } else {

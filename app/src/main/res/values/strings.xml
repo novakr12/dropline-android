@@ -5,4 +5,5 @@
     <string name="notif_channel_events">Transfers and messages</string>
     <string name="notif_channel_progress">Transfer progress</string>
     <string name="tile_send_clipboard">Send Clipboard</string>
+    <string name="action_send_clipboard">Send clipboard</string>
 </resources>

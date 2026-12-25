@@ -20,6 +20,8 @@ object DroplineConstants {
 
 const val CAMERA_FOLDER = "DCIM/Camera"
 
+fun previewLine(text: String, max: Int): String = text.trimStart().lineSequence().first().trimEnd().take(max)
+
 enum class OsKind(val wire: String, val label: String) {
     LINUX("linux", "Linux"),
     WINDOWS("windows", "Windows"),
