@@ -226,6 +226,11 @@ fun choosePeer(peers: List<DiscoveredPeer>, selected: String?, byUser: Boolean):
     return (peers.firstOrNull { it.paired && it.online } ?: peers.firstOrNull { it.paired })?.fingerprint
 }
 
+fun clipTargets(peers: List<DiscoveredPeer>): List<DiscoveredPeer> {
+    val paired = peers.filter { it.paired }
+    return paired.filter { it.online }.ifEmpty { paired }
+}
+
 fun sha256Hex(bytes: ByteArray): String {
     val digest = MessageDigest.getInstance("SHA-256").digest(bytes)
     return bytesToHex(digest)

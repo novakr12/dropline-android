@@ -19,9 +19,13 @@ import android.os.Looper
 import android.os.PowerManager
 import android.provider.MediaStore
 import android.widget.Toast
+import androidx.appcompat.app.AlertDialog
+import androidx.appcompat.app.AppCompatActivity
 import androidx.core.app.NotificationCompat
 import androidx.core.content.ContextCompat
+import androidx.lifecycle.lifecycleScope
 import io.github.novakr12.dropline.core.BackupState
+import io.github.novakr12.dropline.core.DiscoveredPeer
 import io.github.novakr12.dropline.core.DroplineCallbacks
 import io.github.novakr12.dropline.core.DroplineEngine
 import io.github.novakr12.dropline.core.NsdDiscovery
@@ -32,9 +36,11 @@ import io.github.novakr12.dropline.core.PhotoBackup
 import io.github.novakr12.dropline.core.ReceivedFileHandle
 import io.github.novakr12.dropline.core.TransferDirection
 import io.github.novakr12.dropline.core.TransferProgress
+import io.github.novakr12.dropline.core.clipTargets
 import io.github.novakr12.dropline.core.previewLine
 import io.github.novakr12.dropline.core.removeAbandonedParts
 import io.github.novakr12.dropline.core.reserveFile
+import io.github.novakr12.dropline.core.shortFingerprint
 import io.github.novakr12.dropline.ui.resolveDisplayName
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -43,6 +49,7 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.async
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withTimeoutOrNull
 import java.io.File
 import java.io.FileOutputStream
 import java.io.OutputStream
@@ -376,15 +383,42 @@ class DroplineApp : Application(), DroplineCallbacks {
         }
     }
 
-    fun pushClipboardToBestPeer(text: String) {
-        val peers = engine.peers.value
-        val peer = peers.firstOrNull { it.paired && it.online } ?: peers.firstOrNull { it.paired }
-        if (peer == null) {
-            mainHandler.post {
-                Toast.makeText(this, "No paired Dropline device", Toast.LENGTH_SHORT).show()
+    fun sendClipboardFrom(activity: AppCompatActivity, text: String) {
+        activity.lifecycleScope.launch {
+            val paired = engine.peers.value.filter { it.paired }
+            if (paired.size > 1 && paired.count { it.online } < 2) {
+                val check = appScope.launch { engine.probeTrustedPeers() }
+                withTimeoutOrNull(ONLINE_CHECK_MS) { check.join() }
             }
+            chooseClipTarget(activity, text)
+        }
+    }
+
+    private fun chooseClipTarget(activity: AppCompatActivity, text: String) {
+        val targets = clipTargets(engine.peers.value)
+        if (targets.size > 1) {
+            val names = targets.map { peer ->
+                val sameName = targets.count { it.name == peer.name } > 1
+                if (sameName) "${peer.name} (${shortFingerprint(peer.fingerprint)})" else peer.name
+            }
+            AlertDialog.Builder(activity)
+                .setTitle("Send clipboard to")
+                .setItems(names.toTypedArray()) { _, index -> pushClipboard(targets[index], text) }
+                .setNegativeButton("Cancel", null)
+                .setOnDismissListener { activity.finish() }
+                .show()
             return
         }
+        val peer = targets.firstOrNull()
+        if (peer == null) {
+            Toast.makeText(this, "No paired Dropline device", Toast.LENGTH_SHORT).show()
+        } else {
+            pushClipboard(peer, text)
+        }
+        activity.finish()
+    }
+
+    private fun pushClipboard(peer: DiscoveredPeer, text: String) {
         appScope.launch {
             runCatching { engine.sendClipboardText(peer.fingerprint, text) }
                 .onSuccess { link ->
@@ -505,6 +539,7 @@ class DroplineApp : Application(), DroplineCallbacks {
 
     companion object {
         private const val WAKE_LOCK_MS = 30 * 60_000L
+        private const val ONLINE_CHECK_MS = 1_000L
         private const val REQUEST_NOTIF_ID = 2
         private const val CLIPBOARD_NOTIF_ID = 3
         private const val TRANSFER_NOTIF_ID = 4

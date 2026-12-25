@@ -5,17 +5,21 @@ import android.app.PendingIntent
 import android.os.Build
 import android.service.quicksettings.Tile
 import android.service.quicksettings.TileService
+import io.github.novakr12.dropline.core.clipTargets
 
 class SendClipboardTileService : TileService() {
     override fun onStartListening() {
         super.onStartListening()
         val app = application as DroplineApp
-        val peers = app.engine.peers.value
-        val peer = peers.firstOrNull { it.paired && it.online } ?: peers.firstOrNull { it.paired }
+        val targets = clipTargets(app.engine.peers.value)
         qsTile?.apply {
-            state = if (peer != null) Tile.STATE_ACTIVE else Tile.STATE_INACTIVE
+            state = if (targets.isNotEmpty()) Tile.STATE_ACTIVE else Tile.STATE_INACTIVE
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                subtitle = peer?.name ?: "No paired device"
+                subtitle = when {
+                    targets.isEmpty() -> "No paired device"
+                    targets.size == 1 -> targets[0].name
+                    else -> "${targets.size} devices"
+                }
             }
             updateTile()
         }

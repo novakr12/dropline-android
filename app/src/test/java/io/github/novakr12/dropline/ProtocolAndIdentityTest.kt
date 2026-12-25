@@ -16,6 +16,7 @@ import io.github.novakr12.dropline.core.PendingKind
 import io.github.novakr12.dropline.core.ReceivedFileHandle
 import io.github.novakr12.dropline.core.TrustedPeer
 import io.github.novakr12.dropline.core.choosePeer
+import io.github.novakr12.dropline.core.clipTargets
 import io.github.novakr12.dropline.core.parseHostPort
 import io.github.novakr12.dropline.core.previewLine
 import io.github.novakr12.dropline.core.sanitizeRelPath
@@ -401,5 +402,30 @@ class ProtocolAndIdentityTest {
         assertEquals("mine", choosePeer(listOf(online, otherOffline), "other", false))
         assertEquals("other", choosePeer(listOf(online, otherOffline), "other", true))
         assertEquals("mine", choosePeer(listOf(online), "gone", true))
+    }
+
+    @Test
+    fun clipsGoToOnlineDevicesFirst() {
+        fun peer(fp: String, paired: Boolean, online: Boolean) =
+            DiscoveredPeer(fp, fp, OsKind.LINUX, fp, emptyList(), paired, online, 0L)
+        val stranger = peer("stranger", paired = false, online = true)
+        val mineOffline = peer("mine-offline", paired = true, online = false)
+        val mineOnline = peer("mine-online", paired = true, online = true)
+        val otherOnline = peer("other-online", paired = true, online = true)
+        val otherOffline = peer("other-offline", paired = true, online = false)
+
+        assertTrue(clipTargets(listOf(stranger)).isEmpty())
+        assertEquals(
+            listOf("mine-online", "other-online"),
+            clipTargets(listOf(stranger, mineOffline, mineOnline, otherOnline)).map { it.fingerprint },
+        )
+        assertEquals(
+            listOf("mine-online"),
+            clipTargets(listOf(mineOnline, mineOffline)).map { it.fingerprint },
+        )
+        assertEquals(
+            listOf("mine-offline", "other-offline"),
+            clipTargets(listOf(mineOffline, otherOffline)).map { it.fingerprint },
+        )
     }
 }

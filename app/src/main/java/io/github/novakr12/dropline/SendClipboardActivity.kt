@@ -46,10 +46,10 @@ class SendClipboardActivity : AppCompatActivity() {
             .orEmpty()
         if (text.isEmpty()) {
             Toast.makeText(this, "Clipboard is empty", Toast.LENGTH_SHORT).show()
+            finish()
         } else {
-            (application as DroplineApp).pushClipboardToBestPeer(text)
+            (application as DroplineApp).sendClipboardFrom(this, text)
         }
-        finish()
     }
 
     override fun onDestroy() {
