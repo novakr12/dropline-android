@@ -141,6 +141,7 @@ internal class DroplineInbound(private val host: DroplineEngine) {
             val transferId = msg.optString("transfer_id")
             val files = DroplineProtocol.parseFileList(msg.getJSONArray("files"))
             val totalBytes = msg.optLong("total_bytes")
+            val streamedHashes = msg.optBoolean("streamed_hashes", false)
             val peerName = trusted?.name ?: remoteHost.ifBlank { "Device" }
             val accepted = (trusted != null && host.config.value.autoAcceptPaired) || host.awaitApproval(
                 PendingRequest(
@@ -152,14 +153,25 @@ internal class DroplineInbound(private val host: DroplineEngine) {
                     kind = PendingKind.FileOffer(transferId, files, totalBytes),
                 )
             )
-            send(DroplineProtocol.fileAccept(transferId, accepted, if (accepted) null else "declined"))
+            send(
+                DroplineProtocol.fileAccept(
+                    transferId,
+                    accepted,
+                    if (accepted) null else "declined",
+                    streamedHashes = streamedHashes && accepted,
+                )
+            )
             if (!accepted) return
 
             val progress = TransferProgress(
                 transferId, peerName, TransferDirection.RECEIVE,
                 "", 0, files.size, 0L, totalBytes, finished = false,
             )
-            val saved = receiveFiles(files, progress) ?: return
+            val saved = if (streamedHashes) {
+                receiveStreamedHashes(transferId, files, progress)
+            } else {
+                receiveFiles(files, progress)
+            } ?: return
             host.publishTransfer(
                 progress.copy(
                     filesDone = files.size,
@@ -172,6 +184,102 @@ internal class DroplineInbound(private val host: DroplineEngine) {
             val summary = if (files.size == 1) files[0].relPath else "${files.size} files"
             host.emitActivity(peerName, ActivityKind.FILE_RECEIVED, summary, formatBytes(totalBytes), saved)
             host.callbacks.onFileReceived(peerName, summary, saved)
+        }
+
+        /**
+         * Receives an offer whose files carry no hashes: the sender hashes each file while it sends
+         * it and reports the digests afterwards. Nothing is kept unless every digest matches, so a
+         * file is written (and hashed) exactly once on both sides.
+         */
+        private fun receiveStreamedHashes(
+            transferId: String,
+            files: List<FileMeta>,
+            progress: TransferProgress,
+        ): List<String>? {
+            val receiveId = host.nextId.getAndIncrement()
+            val handles = mutableListOf<ReceivedFileHandle>()
+            val digests = mutableListOf<String>()
+            var bytesDone = 0L
+            var currentFile = ""
+            var filesDone = 0
+            var failure: String? = null
+            try {
+                for ((idx, meta) in files.withIndex()) {
+                    val safeRel = requireNotNull(sanitizeRelPath(meta.relPath)) { "unsafe path" }
+                    currentFile = safeRel
+                    val handle = host.callbacks.createReceivedFile(receiveId, idx, safeRel)
+                    handles.add(handle)
+                    var received = bytesDone
+                    var lastEmit = 0L
+                    val digest = handle.output.use { out ->
+                        DroplineProtocol.recvStreamComputingHash(sock.inputStream, meta.size, safeRel, out) { chunk ->
+                            received += chunk
+                            val now = System.currentTimeMillis()
+                            if (now - lastEmit >= 80 || received == progress.bytesTotal) {
+                                host.publishTransfer(
+                                    progress.copy(
+                                        currentFile = safeRel,
+                                        filesDone = idx,
+                                        bytesDone = received,
+                                        fileBytesDone = received - bytesDone,
+                                        fileBytesTotal = meta.size,
+                                    )
+                                )
+                                lastEmit = now
+                            }
+                        }
+                    }
+                    digests.add(digest)
+                    bytesDone += meta.size
+                    filesDone++
+                }
+                failure = digestFailure(
+                    DroplineProtocol.readEnvelope(sock.inputStream, DroplineConstants.MAX_TRUSTED_ENVELOPE_BYTES),
+                    transferId,
+                    files,
+                    digests,
+                )
+                if (failure == null) {
+                    for (handle in handles) handle.commit()
+                }
+            } catch (e: Exception) {
+                failure = e.message ?: "receive error"
+            }
+            failure?.let { reason ->
+                for (handle in handles) runCatching { handle.abort() }
+                host.publishTransfer(
+                    progress.copy(
+                        currentFile = currentFile,
+                        filesDone = filesDone,
+                        bytesDone = bytesDone,
+                        finished = true,
+                        error = reason,
+                    )
+                )
+                send(DroplineProtocol.fileComplete(transferId, false, emptyList(), reason))
+                return null
+            }
+            return handles.map { it.location }
+        }
+
+        /** Returns why the sender's digests do not match what arrived, or `null` when they all do. */
+        private fun digestFailure(
+            msg: JSONObject,
+            transferId: String,
+            files: List<FileMeta>,
+            digests: List<String>,
+        ): String? {
+            if (msg.optString("type") != "file_digests") return "expected file_digests"
+            if (msg.optString("transfer_id") != transferId) return "transfer id mismatch"
+            val hashes = msg.optJSONArray("hashes") ?: return "missing file digests"
+            if (hashes.length() != files.size || hashes.length() != digests.size) return "wrong number of digests"
+            for (i in digests.indices) {
+                val claimed = hashes.optString(i)
+                if (claimed.length != SHA256_HEX_CHARS || !claimed.equals(digests[i], ignoreCase = true)) {
+                    return "SHA-256 mismatch for ${files[i].relPath}"
+                }
+            }
+            return null
         }
 
         private fun receiveFiles(files: List<FileMeta>, progress: TransferProgress): List<String>? {
@@ -298,5 +406,6 @@ internal class DroplineInbound(private val host: DroplineEngine) {
 
     private companion object {
         const val DISCARD_TIMEOUT_MS = 5_000
+        const val SHA256_HEX_CHARS = 64
     }
 }

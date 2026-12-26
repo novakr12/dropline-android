@@ -63,6 +63,14 @@ class ProtocolVectorsTest {
 
         const val GOLDEN_FILE_ACCEPT = """{"type":"file_accept","transfer_id":"tx-001","accepted":true,"reason":null}"""
 
+        const val GOLDEN_FILE_OFFER_STREAMED = """{"type":"file_offer","transfer_id":"tx-003","files":[{"rel_path":"docs/readme.txt","size":12,"sha256":""}],"total_bytes":12,"streamed_hashes":true}"""
+
+        const val GOLDEN_FILE_ACCEPT_STREAMED = """{"type":"file_accept","transfer_id":"tx-001","accepted":true,"reason":null,"streamed_hashes":true}"""
+
+        const val SHA256_HELLO = "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824"
+
+        const val GOLDEN_FILE_DIGESTS = """{"type":"file_digests","transfer_id":"tx-001","hashes":["2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824"]}"""
+
         const val GOLDEN_FILE_COMPLETE = """{"type":"file_complete","transfer_id":"tx-001","ok":true,"saved_paths":["/downloads/readme.txt"],"reason":null}"""
 
         const val GOLDEN_CLIPBOARD_TEXT = """{"type":"clipboard_push","kind":"text","size":5,"sha256":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}"""
@@ -211,6 +219,36 @@ class ProtocolVectorsTest {
     @Test
     fun fileAcceptEnvelopeMatchesRustGoldenJson() {
         assertGolden(GOLDEN_FILE_ACCEPT, DroplineProtocol.fileAccept("tx-001", accepted = true))
+    }
+
+    @Test
+    fun streamedFileOfferEnvelopeMatchesRustGoldenJson() {
+        val offer = DroplineProtocol.fileOffer(
+            transferId = "tx-003",
+            files = listOf(FileMeta(relPath = "docs/readme.txt", size = 12L, sha256 = "")),
+            totalBytes = 12L,
+            streamedHashes = true,
+        )
+        assertGolden(GOLDEN_FILE_OFFER_STREAMED, offer)
+        assertTrue(offer.getBoolean("streamed_hashes"))
+        // A streamed offer carries no digest: the sender reports it once the bytes are out.
+        assertEquals("", offer.getJSONArray("files").getJSONObject(0).getString("sha256"))
+    }
+
+    @Test
+    fun streamedFileAcceptEnvelopeMatchesRustGoldenJson() {
+        val accept = DroplineProtocol.fileAccept("tx-001", accepted = true, streamedHashes = true)
+        assertGolden(GOLDEN_FILE_ACCEPT_STREAMED, accept)
+        assertTrue(accept.getBoolean("streamed_hashes"))
+        // A plain accept stays wire-identical to Rust: no streamed_hashes key at all.
+        assertFalse(DroplineProtocol.fileAccept("tx-001", accepted = true).has("streamed_hashes"))
+    }
+
+    @Test
+    fun fileDigestsEnvelopeMatchesRustGoldenJson() {
+        val digests = DroplineProtocol.fileDigests("tx-001", listOf(SHA256_HELLO))
+        assertGolden(GOLDEN_FILE_DIGESTS, digests)
+        assertEquals(SHA256_HELLO, digests.getJSONArray("hashes").getString(0))
     }
 
     @Test

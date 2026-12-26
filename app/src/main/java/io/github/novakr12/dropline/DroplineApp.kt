@@ -6,6 +6,7 @@ import android.app.NotificationManager
 import android.app.PendingIntent
 import android.content.ClipData
 import android.content.ClipboardManager
+import android.content.ContentResolver
 import android.content.ContentValues
 import android.content.Context
 import android.content.Intent
@@ -18,6 +19,7 @@ import android.os.Handler
 import android.os.Looper
 import android.os.PowerManager
 import android.provider.MediaStore
+import android.provider.OpenableColumns
 import android.widget.Toast
 import androidx.appcompat.app.AlertDialog
 import androidx.appcompat.app.AppCompatActivity
@@ -159,7 +161,7 @@ class DroplineApp : Application(), DroplineCallbacks {
             try {
                 keepAwake("dropline:send") { stayAwake ->
                     val files = uris.map { uri ->
-                        OutgoingFile(resolveDisplayName(contentResolver, uri)) {
+                        OutgoingFile(resolveDisplayName(contentResolver, uri), resolveFileSize(contentResolver, uri)) {
                             stayAwake()
                             contentResolver.openInputStream(uri)
                                 ?: throw IllegalStateException("Cannot read selected file")
@@ -553,4 +555,21 @@ class DroplineApp : Application(), DroplineCallbacks {
         const val CHANNEL_EVENTS = "dropline_events"
         const val CHANNEL_PROGRESS = "dropline_progress"
     }
+}
+
+/**
+ * The size of the content behind [uri], or `null` when the provider does not know it. Knowing it
+ * lets the engine stream the file once and hash it on the way instead of reading it twice.
+ */
+private fun resolveFileSize(resolver: ContentResolver, uri: Uri): Long? {
+    resolver.query(uri, arrayOf(OpenableColumns.SIZE), null, null, null)?.use { cursor ->
+        if (cursor.moveToFirst()) {
+            val idx = cursor.getColumnIndex(OpenableColumns.SIZE)
+            if (idx >= 0 && !cursor.isNull(idx)) {
+                val size = cursor.getLong(idx)
+                if (size >= 0L) return size
+            }
+        }
+    }
+    return null
 }

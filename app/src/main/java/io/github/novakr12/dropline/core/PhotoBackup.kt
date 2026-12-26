@@ -17,8 +17,11 @@ import kotlin.coroutines.CoroutineContext
 data class BackupItem(
     val key: String,
     val relPath: String,
+    val size: Long? = null,
     val open: () -> InputStream,
-)
+) {
+    constructor(key: String, relPath: String, open: () -> InputStream) : this(key, relPath, null, open)
+}
 
 data class BackupState(
     val running: Boolean,
@@ -109,7 +112,7 @@ class PhotoBackup(
     private suspend fun sendWithRetries(peerFp: String, item: BackupItem, batch: Batch) {
         val context = currentCoroutineContext()
         val name = item.relPath.substringAfterLast('/')
-        val file = OutgoingFile(item.relPath) {
+        val file = OutgoingFile(item.relPath, item.size) {
             try {
                 PhotoStream(item.open(), context)
             } catch (e: Exception) {

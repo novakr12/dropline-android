@@ -108,6 +108,7 @@ object DroplineProtocol {
         totalBytes: Long,
         backup: Boolean = false,
         batch: Batch? = null,
+        streamedHashes: Boolean = false,
     ): JSONObject = JSONObject().apply {
         put("type", "file_offer")
         if (backup) put("backup", true)
@@ -116,6 +117,8 @@ object DroplineProtocol {
         }
         put("transfer_id", transferId)
         put("total_bytes", totalBytes)
+        // Only streamed offers carry the flag; pre-hashed offers stay byte-identical to Rust.
+        if (streamedHashes) put("streamed_hashes", true)
         val arr = JSONArray()
         for (f in files) {
             arr.put(
@@ -129,13 +132,26 @@ object DroplineProtocol {
         put("files", arr)
     }
 
-    fun fileAccept(transferId: String, accepted: Boolean, reason: String? = null): JSONObject =
-        JSONObject().apply {
-            put("type", "file_accept")
-            put("transfer_id", transferId)
-            put("accepted", accepted)
-            put("reason", reason ?: JSONObject.NULL)
-        }
+    fun fileAccept(
+        transferId: String,
+        accepted: Boolean,
+        reason: String? = null,
+        streamedHashes: Boolean = false,
+    ): JSONObject = JSONObject().apply {
+        put("type", "file_accept")
+        put("transfer_id", transferId)
+        put("accepted", accepted)
+        put("reason", reason ?: JSONObject.NULL)
+        // Accepting in streamed mode tells the sender to hash while it sends.
+        if (streamedHashes) put("streamed_hashes", true)
+    }
+
+    /** The per-file SHA-256 values a sender hashes on the fly, sent after all the bytes. */
+    fun fileDigests(transferId: String, hashes: List<String>): JSONObject = JSONObject().apply {
+        put("type", "file_digests")
+        put("transfer_id", transferId)
+        put("hashes", JSONArray(hashes))
+    }
 
     fun fileComplete(
         transferId: String,
@@ -255,6 +271,59 @@ object DroplineProtocol {
         if (!got.equals(meta.sha256, ignoreCase = true)) {
             throw IllegalStateException("SHA-256 mismatch for ${meta.relPath}: expected ${meta.sha256}, got $got")
         }
+    }
+
+    /** Streams [expectedSize] bytes while hashing them: the file is read only once. */
+    fun sendStreamHashing(
+        out: OutputStream,
+        input: InputStream,
+        expectedSize: Long,
+        onChunk: (Long) -> Unit,
+    ): String {
+        val digest = MessageDigest.getInstance("SHA-256")
+        val buf = ByteArray(DroplineConstants.CHUNK_SIZE)
+        var sent = 0L
+        while (sent < expectedSize) {
+            val n = input.read(buf, 0, minOf(expectedSize - sent, buf.size.toLong()).toInt())
+            if (n <= 0) break
+            out.write(buf, 0, n)
+            digest.update(buf, 0, n)
+            sent += n
+            onChunk(n.toLong())
+        }
+        out.flush()
+        if (sent != expectedSize) {
+            throw IllegalStateException("File size changed while sending: expected $expectedSize, sent $sent")
+        }
+        return bytesToHex(digest.digest())
+    }
+
+    /**
+     * Receives [expectedSize] bytes into [dest] and returns their lowercase hex SHA-256. Unlike
+     * [recvStream] nothing is verified yet: the sender reports its digests in a `file_digests`
+     * envelope once every byte has arrived.
+     */
+    fun recvStreamComputingHash(
+        input: InputStream,
+        expectedSize: Long,
+        relPath: String,
+        dest: OutputStream,
+        onChunk: (Long) -> Unit,
+    ): String {
+        val digest = MessageDigest.getInstance("SHA-256")
+        val buf = ByteArray(DroplineConstants.CHUNK_SIZE)
+        var remaining = expectedSize
+        while (remaining > 0) {
+            val want = minOf(remaining, buf.size.toLong()).toInt()
+            val n = input.read(buf, 0, want)
+            if (n < 0) throw EOFException("Unexpected EOF while receiving $relPath")
+            dest.write(buf, 0, n)
+            digest.update(buf, 0, n)
+            remaining -= n
+            onChunk(n.toLong())
+        }
+        dest.flush()
+        return bytesToHex(digest.digest())
     }
 
     fun readExact(input: InputStream, size: Int): ByteArray {

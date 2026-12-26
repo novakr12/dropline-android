@@ -31,8 +31,14 @@ import javax.net.ssl.SSLContext
 import javax.net.ssl.SSLServerSocket
 import javax.net.ssl.SSLSocket
 
+/**
+ * A file to send. [size] is the length in bytes when it is already known (files, MediaStore
+ * entries): the engine then streams the file once and hashes it on the way. Leave it `null` for
+ * generated streams of unknown length, which are probed and hashed before the offer instead.
+ */
 data class OutgoingFile(
     val name: String,
+    val size: Long? = null,
     val openInput: () -> InputStream,
 )
 

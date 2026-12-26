@@ -6,6 +6,7 @@ import kotlinx.coroutines.async
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
+import org.json.JSONObject
 import java.io.IOException
 import java.io.OutputStream
 import java.net.SocketTimeoutException
@@ -207,6 +208,70 @@ internal class DroplineOutbound(private val host: DroplineEngine) {
             )
         )
 
+        // Known sizes let every file be read once: hashed while it streams. Streams of unknown
+        // length still have to be probed and hashed before the offer is sent.
+        val canStreamHashes = files.all { it.size != null && it.size >= 0L }
+        if (canStreamHashes) {
+            sendWithStreamedHashes(peerFp, files, transferId, peerName, backup, batch, guard, report)
+                ?.let { return it }
+        }
+        return sendPreHashed(peerFp, files, transferId, peerName, backup, batch, guard, report)
+    }
+
+    /**
+     * Offers [files] without their hashes and sends them in a single pass, hashing as they stream.
+     * Returns `null` when the receiver is too old to verify streamed hashes: the files are then
+     * hashed up front and offered again.
+     */
+    private suspend fun sendWithStreamedHashes(
+        peerFp: String,
+        files: List<OutgoingFile>,
+        transferId: String,
+        peerName: String,
+        backup: Boolean,
+        batch: Batch?,
+        guard: SocketGuard,
+        report: (TransferProgress) -> Unit,
+    ): List<String>? {
+        val metas = files.map { f ->
+            val safeName = sanitizeRelPath(f.name) ?: throw IllegalArgumentException("Invalid file name: ${f.name}")
+            FileMeta(safeName, f.size!!, "")
+        }
+        val totalBytes = metas.sumOf { it.size }
+
+        val (_, sock, link) = connectVerified(peerFp, guard)
+        return sock.use {
+            val out = guard.outputOf(it)
+            it.soTimeout = 65_000 // The other side has 60 s to approve.
+            val offer = DroplineProtocol.fileOffer(
+                transferId, metas, totalBytes, backup, batch, streamedHashes = true,
+            )
+            val accept = offerTransfer(it, out, offer)
+            if (!accept.optBoolean("streamed_hashes", false)) return@use null
+
+            val complete = awaitFileComplete(it, backup) { stopped ->
+                val hashes = sendFileContents(out, files, metas, transferId, peerName, report, stopped, hash = true)
+                DroplineProtocol.writeEnvelope(out, DroplineProtocol.fileDigests(transferId, hashes))
+                guard.allSent = true
+            }
+            finishTransfer(complete, transferId, peerName, metas, totalBytes, backup, link, report)
+        }
+    }
+
+    /**
+     * Hashes every file before offering it: the only option when a file's length is unknown. Each
+     * file is therefore read twice, once here and once while it is sent.
+     */
+    private suspend fun sendPreHashed(
+        peerFp: String,
+        files: List<OutgoingFile>,
+        transferId: String,
+        peerName: String,
+        backup: Boolean,
+        batch: Batch?,
+        guard: SocketGuard,
+        report: (TransferProgress) -> Unit,
+    ): List<String> {
         if (!backup) connectVerified(peerFp, guard).second.close()
 
         val metas = mutableListOf<FileMeta>()
@@ -222,71 +287,104 @@ internal class DroplineOutbound(private val host: DroplineEngine) {
         return sock.use {
             val out = guard.outputOf(it)
             it.soTimeout = 65_000 // The other side has 60 s to approve.
-            val offer = DroplineProtocol.fileOffer(transferId, metas, totalBytes, backup, batch)
-            val offerBytes = offer.toString().toByteArray(StandardCharsets.UTF_8).size
-            check(offerBytes <= DroplineConstants.MAX_TRUSTED_ENVELOPE_BYTES) {
-                "Too many files for one transfer; send fewer at a time"
-            }
-            val accept = try {
-                DroplineProtocol.writeEnvelope(out, offer)
-                DroplineProtocol.readEnvelope(it.inputStream)
-            } catch (e: IOException) {
-                if (offerBytes <= DroplineConstants.MAX_ENVELOPE_BYTES) throw e
-                throw IOException("${e.message} (an older Dropline there can't take this many files; update it)", e)
-            }
-            if (accept.optString("type") != "file_accept" || !accept.optBoolean("accepted", false)) {
-                throw IllegalStateException(DroplineProtocol.optNonEmpty(accept, "reason") ?: "Transfer declined")
-            }
+            offerTransfer(it, out, DroplineProtocol.fileOffer(transferId, metas, totalBytes, backup, batch))
 
-            val complete = coroutineScope {
-                it.soTimeout = 0
-                val reply = async {
-                    runCatching {
-                        DroplineProtocol.readEnvelope(it.inputStream, DroplineConstants.MAX_TRUSTED_ENVELOPE_BYTES)
-                    }
-                }
-                try {
-                    val sendError = runCatching {
-                        sendFileContents(out, files, metas, transferId, peerName, report) { reply.isCompleted }
-                        guard.allSent = true
-                    }.exceptionOrNull()
-                    val patience = when {
-                        sendError != null -> FAILURE_REASON_TIMEOUT_MS
-                        backup -> BACKUP_CONFIRM_TIMEOUT_MS
-                        else -> host.confirmTimeoutMs
-                    }
-                    val answer = withTimeoutOrNull(patience) { reply.await() }
-                    answer?.getOrNull()
-                        ?: throw sendError
-                            ?: answer?.exceptionOrNull()
-                            ?: SocketTimeoutException("Timed out waiting for transfer confirmation")
-                } finally {
-                    it.close()
-                }
+            val complete = awaitFileComplete(it, backup) { stopped ->
+                sendFileContents(out, files, metas, transferId, peerName, report, stopped, false)
+                guard.allSent = true
             }
-            if (complete.optString("type") != "file_complete" || !complete.optBoolean("ok", false)) {
-                throw IllegalStateException(DroplineProtocol.optNonEmpty(complete, "reason") ?: "Transfer failed on peer")
-            }
-
-            val savedArr = complete.optJSONArray("saved_paths")
-            val saved = buildList {
-                if (savedArr != null) {
-                    for (i in 0 until savedArr.length()) add(savedArr.optString(i))
-                }
-            }
-            if (backup) return@use saved
-            report(
-                TransferProgress(
-                    transferId, peerName, TransferDirection.SEND, "", files.size, files.size,
-                    totalBytes, totalBytes, finished = true,
-                )
-            )
-            val summary = if (files.size == 1) metas[0].relPath else "${files.size} files"
-            host.emitActivity(peerName, ActivityKind.FILE_SENT, summary, "${formatBytes(totalBytes)} via ${link.label}")
-            saved
+            finishTransfer(complete, transferId, peerName, metas, totalBytes, backup, link, report)
         }
     }
 
+    /** Sends one `file_offer` and returns the peer's `file_accept`, or throws when it declined. */
+    private fun offerTransfer(sock: SSLSocket, out: OutputStream, offer: JSONObject): JSONObject {
+        val offerBytes = offer.toString().toByteArray(StandardCharsets.UTF_8).size
+        check(offerBytes <= DroplineConstants.MAX_TRUSTED_ENVELOPE_BYTES) {
+            "Too many files for one transfer; send fewer at a time"
+        }
+        val accept = try {
+            DroplineProtocol.writeEnvelope(out, offer)
+            DroplineProtocol.readEnvelope(sock.inputStream)
+        } catch (e: IOException) {
+            if (offerBytes <= DroplineConstants.MAX_ENVELOPE_BYTES) throw e
+            throw IOException("${e.message} (an older Dropline there can't take this many files; update it)", e)
+        }
+        if (accept.optString("type") != "file_accept" || !accept.optBoolean("accepted", false)) {
+            throw IllegalStateException(DroplineProtocol.optNonEmpty(accept, "reason") ?: "Transfer declined")
+        }
+        return accept
+    }
+
+    /**
+     * Runs [send] while a concurrent reader waits for the peer's verdict, so a receiver that stops
+     * reading fails the send instead of hanging it.
+     */
+    private suspend fun awaitFileComplete(
+        sock: SSLSocket,
+        backup: Boolean,
+        send: (stopped: () -> Boolean) -> Unit,
+    ): JSONObject = coroutineScope {
+        sock.soTimeout = 0
+        val reply = async {
+            runCatching {
+                DroplineProtocol.readEnvelope(sock.inputStream, DroplineConstants.MAX_TRUSTED_ENVELOPE_BYTES)
+            }
+        }
+        try {
+            val sendError = runCatching { send { reply.isCompleted } }.exceptionOrNull()
+            val patience = when {
+                sendError != null -> FAILURE_REASON_TIMEOUT_MS
+                backup -> BACKUP_CONFIRM_TIMEOUT_MS
+                else -> host.confirmTimeoutMs
+            }
+            val answer = withTimeoutOrNull(patience) { reply.await() }
+            answer?.getOrNull()
+                ?: throw sendError
+                    ?: answer?.exceptionOrNull()
+                    ?: SocketTimeoutException("Timed out waiting for transfer confirmation")
+        } finally {
+            sock.close()
+        }
+    }
+
+    /** Turns the peer's `file_complete` into the saved paths plus the final progress and activity. */
+    private fun finishTransfer(
+        complete: JSONObject,
+        transferId: String,
+        peerName: String,
+        metas: List<FileMeta>,
+        totalBytes: Long,
+        backup: Boolean,
+        link: LinkKind,
+        report: (TransferProgress) -> Unit,
+    ): List<String> {
+        if (complete.optString("type") != "file_complete" || !complete.optBoolean("ok", false)) {
+            throw IllegalStateException(DroplineProtocol.optNonEmpty(complete, "reason") ?: "Transfer failed on peer")
+        }
+
+        val savedArr = complete.optJSONArray("saved_paths")
+        val saved = buildList {
+            if (savedArr != null) {
+                for (i in 0 until savedArr.length()) add(savedArr.optString(i))
+            }
+        }
+        if (backup) return saved
+        report(
+            TransferProgress(
+                transferId, peerName, TransferDirection.SEND, "", metas.size, metas.size,
+                totalBytes, totalBytes, finished = true,
+            )
+        )
+        val summary = if (metas.size == 1) metas[0].relPath else "${metas.size} files"
+        host.emitActivity(peerName, ActivityKind.FILE_SENT, summary, "${formatBytes(totalBytes)} via ${link.label}")
+        return saved
+    }
+
+    /**
+     * Streams every file of the transfer exactly once, reporting progress as the bytes go out.
+     * With [hash] set the per-file SHA-256 values are collected on the way and returned.
+     */
     private fun sendFileContents(
         out: OutputStream,
         files: List<OutgoingFile>,
@@ -295,40 +393,48 @@ internal class DroplineOutbound(private val host: DroplineEngine) {
         peerName: String,
         report: (TransferProgress) -> Unit,
         stopped: () -> Boolean,
-    ) {
+        hash: Boolean,
+    ): List<String> {
         val totalBytes = metas.sumOf { it.size }
+        val hashes = mutableListOf<String>()
         var bytesDone = 0L
         for ((idx, f) in files.withIndex()) {
             val meta = metas[idx]
             var localDone = 0L
             var lastEmit = 0L
-            f.openInput().use { input ->
-                DroplineProtocol.sendStream(out, input, meta.size) { chunk ->
-                    check(!stopped()) { "Peer stopped receiving" }
-                    localDone += chunk
-                    val now = System.currentTimeMillis()
-                    if (now - lastEmit >= 80 || bytesDone + localDone == totalBytes) {
-                        report(
-                            TransferProgress(
-                                transferId = transferId,
-                                peerName = peerName,
-                                direction = TransferDirection.SEND,
-                                currentFile = meta.relPath,
-                                filesDone = idx,
-                                filesTotal = files.size,
-                                bytesDone = bytesDone + localDone,
-                                bytesTotal = totalBytes,
-                                finished = false,
-                                fileBytesDone = localDone,
-                                fileBytesTotal = meta.size,
-                            )
+            val onChunk: (Long) -> Unit = { chunk ->
+                check(!stopped()) { "Peer stopped receiving" }
+                localDone += chunk
+                val now = System.currentTimeMillis()
+                if (now - lastEmit >= 80 || bytesDone + localDone == totalBytes) {
+                    report(
+                        TransferProgress(
+                            transferId = transferId,
+                            peerName = peerName,
+                            direction = TransferDirection.SEND,
+                            currentFile = meta.relPath,
+                            filesDone = idx,
+                            filesTotal = files.size,
+                            bytesDone = bytesDone + localDone,
+                            bytesTotal = totalBytes,
+                            finished = false,
+                            fileBytesDone = localDone,
+                            fileBytesTotal = meta.size,
                         )
-                        lastEmit = now
-                    }
+                    )
+                    lastEmit = now
+                }
+            }
+            f.openInput().use { input ->
+                if (hash) {
+                    hashes.add(DroplineProtocol.sendStreamHashing(out, input, meta.size, onChunk))
+                } else {
+                    DroplineProtocol.sendStream(out, input, meta.size, onChunk)
                 }
             }
             bytesDone += meta.size
         }
+        return hashes
     }
 
     private companion object {

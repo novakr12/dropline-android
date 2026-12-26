@@ -457,7 +457,7 @@ class TransferTest {
         val computer = receiver.identity.fingerprint
         val open = mutableListOf<SSLSocket>()
         withFakeReceiver({ open += it }) {
-            val file = OutgoingFile("movie.mkv", ::endlessInput)
+            val file = OutgoingFile("movie.mkv", openInput = ::endlessInput)
             val send = withTimeout(20_000L) { runCatching { impatient.sendFiles(computer, listOf(file)) } }
             assertEquals("Peer stopped receiving", send.exceptionOrNull()?.message)
         }
@@ -495,7 +495,7 @@ class TransferTest {
         pair()
         val computer = receiver.identity.fingerprint
         val phone = senderWithAndroidTls()
-        for (file in listOf(OutgoingFile("movie.mkv", ::endlessInput), OutgoingFile("a.txt") { "x".byteInputStream() })) {
+        for (file in listOf(OutgoingFile("movie.mkv", openInput = ::endlessInput), OutgoingFile("a.txt") { "x".byteInputStream() })) {
             val stuck = CompletableDeferred<SSLSocket>()
             withFakeReceiver({ stuck.complete(it) }) {
                 assertStops({ stuck.await(); delay(500L) }) { phone.sendFiles(computer, listOf(file), stop = it) }
@@ -657,6 +657,49 @@ class TransferTest {
             assertTrue(item.locations.all { File(it).isFile })
             assertEquals(item.locations, receiver.transfer.value?.saved)
         }
+    }
+
+    @Test
+    fun aFileOfKnownSizeIsReadOnlyOnce() = runBlocking {
+        pair()
+        val payload = ByteArray(512 * 1024) { (it % 251).toByte() }
+        var openCount = 0
+        val video = OutgoingFile("video.bin", size = payload.size.toLong()) {
+            openCount++
+            ByteArrayInputStream(payload)
+        }
+
+        val saved = sender.sendFiles(receiver.identity.fingerprint, listOf(video))
+
+        assertEquals(1, openCount)
+        assertEquals(listOf(File(downloads, "video.bin").absolutePath), saved)
+        assertArrayEquals(payload, File(saved.single()).readBytes())
+    }
+
+    @Test
+    fun aTamperedDigestIsRejectedAndKeepsNothing() = runBlocking {
+        pair()
+        val bytes = "hello".toByteArray()
+        val meta = FileMeta("video.bin", bytes.size.toLong(), "")
+        val endpoint = listOf(PeerEndpoint("127.0.0.1", receiver.listeningPort, LinkKind.DIRECT))
+        val socket = DroplineTls.connectToEndpoints(endpoint, DroplineTls.createSslContext(sender.identity)).first
+        socket.use {
+            val offer = DroplineProtocol.fileOffer("tampered", listOf(meta), meta.size, streamedHashes = true)
+            DroplineProtocol.writeEnvelope(it.outputStream, offer)
+            val accept = DroplineProtocol.readEnvelope(it.inputStream)
+            assertTrue(accept.getBoolean("accepted"))
+            assertTrue(accept.getBoolean("streamed_hashes"))
+            it.outputStream.write(bytes)
+            it.outputStream.flush()
+            val lie = listOf(sha256Hex("bye".toByteArray()))
+            DroplineProtocol.writeEnvelope(it.outputStream, DroplineProtocol.fileDigests("tampered", lie))
+
+            val complete = DroplineProtocol.readEnvelope(it.inputStream)
+
+            assertFalse(complete.getBoolean("ok"))
+            assertEquals("SHA-256 mismatch for video.bin", DroplineProtocol.optNonEmpty(complete, "reason"))
+        }
+        assertEquals(emptyList<String>(), downloads.list()!!.toList())
     }
 
     @Test

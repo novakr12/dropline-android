@@ -57,9 +57,11 @@ fun Context.findPhotos(deviceName: String, folders: Set<String>): List<BackupIte
         val modified = it.getLong(3)
         val taken = it.getLong(4).takeIf { ms -> ms > 0 } ?: (modified * 1000)
         val dir = if (folder == CAMERA_FOLDER) device else "$device/${safeName(folder.substringAfterLast('/'))}"
+        val size = it.getLong(2)
         BackupItem(
-            key = "$name|${it.getLong(2)}|$modified",
+            key = "$name|$size|$modified",
             relPath = "$dir/${month.format(Date(taken))}/$name",
+            size = size.takeIf { bytes -> bytes >= 0L },
             open = { openOriginal(uri) },
         )
     }
