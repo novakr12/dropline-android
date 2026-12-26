@@ -12,8 +12,8 @@ android {
         applicationId = "io.github.novakr12.dropline"
         minSdk = 26
         targetSdk = 36
-        versionCode = 20
-        versionName = "0.1.19"
+        versionCode = 21
+        versionName = "0.1.20"
     }
 
     signingConfigs {
@@ -64,6 +64,9 @@ android {
 
     testOptions {
         unitTests.isIncludeAndroidResources = true
+        unitTests.all { test ->
+            test.inputs.files(listOfNotNull(System.getenv("DROPLINE_BIN"), System.getenv("DROPLINE_SAMPLES")))
+        }
     }
 }
 

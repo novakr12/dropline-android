@@ -33,7 +33,6 @@ import io.github.novakr12.dropline.core.BackupState
 import io.github.novakr12.dropline.core.CAMERA_FOLDER
 import io.github.novakr12.dropline.core.DOWNLOADS_URL
 import io.github.novakr12.dropline.core.DiscoveredPeer
-import io.github.novakr12.dropline.core.DroplineConstants
 import io.github.novakr12.dropline.core.OsKind
 import io.github.novakr12.dropline.core.PairingInfo
 import io.github.novakr12.dropline.core.PendingKind
@@ -335,10 +334,11 @@ class MainActivity : AppCompatActivity() {
         }
         findViewById<View>(R.id.btnManualPair).setOnClickListener {
             val input = findViewById<EditText>(R.id.manualPairInput)
+            if (engine.pairProgress.value != null) return@setOnClickListener
             val target = input.text.toString().trim()
             if (target.isEmpty()) return@setOnClickListener
             input.setText("")
-            pairWith(target)
+            pairWith(target) { if (input.text.isEmpty()) input.setText(target) }
         }
         findViewById<View>(R.id.btnCopyUri).setOnClickListener {
             copyText(engine.pairingUri(), "Pairing URI copied")
@@ -367,10 +367,14 @@ class MainActivity : AppCompatActivity() {
         updatesCheck.isChecked = initialCfg.checkForUpdates
 
         findViewById<View>(R.id.btnSaveSettings).setOnClickListener {
+            val port = portInput.text.toString().trim().toIntOrNull()?.takeIf { it in 1..65535 }
+            if (port == null) {
+                showToast("Port must be a number from 1 to 65535", true)
+                return@setOnClickListener
+            }
             val updated = engine.config.value.copy(
                 deviceName = nameInput.text.toString().trim().ifBlank { "Android" },
-                port = portInput.text.toString().toIntOrNull()?.takeIf { it in 1..65535 }
-                    ?: DroplineConstants.DEFAULT_PORT,
+                port = port,
                 autoAcceptPaired = autoAcceptCheck.isChecked,
                 receiveInBackground = bgCheck.isChecked,
                 checkForUpdates = updatesCheck.isChecked,
@@ -762,7 +766,7 @@ class MainActivity : AppCompatActivity() {
         if (idx == 2) updateLocalPairCard()
     }
 
-    private fun pairWith(target: String, displayName: String? = null) {
+    private fun pairWith(target: String, displayName: String? = null, onFailed: () -> Unit = {}) {
         if (engine.pairProgress.value != null) return
         lifecycleScope.launch {
             runCatching { engine.pairTarget(target, displayName) }
@@ -771,7 +775,10 @@ class MainActivity : AppCompatActivity() {
                     showToast("Paired with ${peer.name} (SAS $sas)", false)
                     selectTab(0)
                 }
-                .onFailure { showToast(it.message ?: "Pair failed", true) }
+                .onFailure {
+                    onFailed()
+                    showToast(it.message ?: "Pair failed", true)
+                }
         }
     }
 

@@ -34,3 +34,31 @@ jobs:
         with:
           name: dropline-debug-apk
           path: app/build/outputs/apk/debug/app-debug.apk
+
+  interop:
+    name: Phone and desktop program together
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      LC_ALL: C.UTF-8
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/checkout@v7
+        with:
+          repository: novakr12/dropline
+          path: desktop
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: desktop
+      - run: cargo build --locked
+        working-directory: desktop
+      - uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: "21"
+      - uses: gradle/actions/setup-gradle@v6
+      - run: ./gradlew --no-daemon testDebugUnitTest --tests '*InteropTest*'
+        env:
+          DROPLINE_BIN: ${{ github.workspace }}/desktop/target/debug/dropline
+          DROPLINE_SAMPLES: ${{ github.workspace }}/desktop/core/src/protocol-samples.json
