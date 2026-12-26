@@ -84,6 +84,9 @@ class DroplineEngine(
     private val liveByFp = linkedMapOf<String, DiscoveredPeer>()
     private val pendingDeferreds = ConcurrentHashMap<Long, CompletableDeferred<Boolean>>()
 
+    /** Fingerprints of the peers with a prompt on screen; guarded by [lock]. */
+    private val awaitingFps = mutableSetOf<String>()
+
     private val _config = MutableStateFlow(storage.loadConfig(defaultDeviceName))
     val config: StateFlow<AppConfig> = _config.asStateFlow()
 
@@ -428,14 +431,41 @@ class DroplineEngine(
         _transfer.update(update)
     }
 
+    /**
+     * True while another prompt could be queued: room below [MAX_PENDING_APPROVALS] and no prompt
+     * for that device already open.
+     */
+    internal fun canAcceptApproval(peerFp: String): Boolean = synchronized(lock) {
+        hasApprovalRoomLocked(peerFp.lowercase(Locale.ROOT))
+    }
+
+    /** Must be called while holding [lock]. */
+    private fun hasApprovalRoomLocked(key: String): Boolean =
+        awaitingFps.size < MAX_PENDING_APPROVALS && key !in awaitingFps
+
+    /**
+     * Shows [req] and waits for the user's answer. Returns `false` straight away when the prompt
+     * queue is full or that device already has a prompt open, so an unauthenticated peer cannot
+     * flood the screen with pairing requests.
+     */
     internal suspend fun awaitApproval(req: PendingRequest): Boolean {
+        val key = req.peerFp.lowercase(Locale.ROOT)
+        val admitted = synchronized(lock) {
+            val room = hasApprovalRoomLocked(key)
+            if (room) awaitingFps.add(key)
+            room
+        }
+        if (!admitted) return false
         val deferred = CompletableDeferred<Boolean>()
-        pendingDeferreds[req.id] = deferred
-        _pending.update { it + req }
-        val accepted = withTimeoutOrNull(60_000L) { deferred.await() } ?: false
-        pendingDeferreds.remove(req.id)
-        _pending.update { list -> list.filterNot { it.id == req.id } }
-        return accepted
+        try {
+            pendingDeferreds[req.id] = deferred
+            _pending.update { it + req }
+            return withTimeoutOrNull(60_000L) { deferred.await() } ?: false
+        } finally {
+            synchronized(lock) { awaitingFps.remove(key) }
+            pendingDeferreds.remove(req.id)
+            _pending.update { list -> list.filterNot { it.id == req.id } }
+        }
     }
 
     internal fun saveTrustedPeer(peer: TrustedPeer) {
@@ -528,6 +558,7 @@ class DroplineEngine(
 
     companion object {
         private const val MAX_INBOUND_CONNECTIONS = 16
+        private const val MAX_PENDING_APPROVALS = 4
         private const val PEER_STALE_MS = 90_000L
     }
 }

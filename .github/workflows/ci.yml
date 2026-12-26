@@ -3,6 +3,9 @@ name: CI
 on:
   push:
   pull_request:
+  schedule:
+    # Weekly run so the live Rust↔Kotlin interop job keeps being exercised.
+    - cron: "0 6 * * 1"
 
 concurrency:
   group: ci-${{ github.ref }}

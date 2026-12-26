@@ -143,6 +143,24 @@ class ProtocolAndIdentityTest {
     }
 
     @Test
+    fun sanitizeRelPathDropsTrailingDotsAndSpacesAndRefusesDeviceNames() {
+        assertEquals("docs/report.pdf", sanitizeRelPath("docs/report.pdf..."))
+        assertEquals("holiday.jpg", sanitizeRelPath("holiday.jpg  "))
+        assertEquals("a/b.txt", sanitizeRelPath("a./b.txt."))
+        assertNull(sanitizeRelPath("docs/..."))
+        assertNull(sanitizeRelPath("docs/ . "))
+        assertNull(sanitizeRelPath("a/.. /b"))
+        assertNull(sanitizeRelPath("a\\..\\b"))
+        for (reserved in listOf("CON", "con.txt", "PRN", "AUX.log", "NUL", "COM1", "com9.tar.gz", "LPT1", "lpt9")) {
+            assertNull(reserved, sanitizeRelPath(reserved))
+            assertNull(reserved, sanitizeRelPath("docs/$reserved"))
+            assertNull("$reserved.", sanitizeRelPath("$reserved."))
+        }
+        assertEquals("console.txt", sanitizeRelPath("console.txt"))
+        assertEquals("com10.txt", sanitizeRelPath("com10.txt"))
+    }
+
+    @Test
     fun previewSkipsBlankSpaceBeforeTheText() {
         assertEquals("hello", previewLine("\n\n   \n  hello\nworld", 64))
         assertEquals("", previewLine("  \n ", 64))

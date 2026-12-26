@@ -234,6 +234,41 @@ class ScreenTest {
     }
 
     @Test
+    fun theScreenComesBackAsItWasAfterARotation() {
+        pairedComputer("Laptop")
+        pairedComputer("PC")
+        runBlocking { app.engine.probeTrustedPeers() }
+        assertEquals(2, app.engine.peers.value.count { it.online })
+        File(app.filesDir, "update-check").writeText(BuildConfig.VERSION_NAME)
+
+        val controller = Robolectric.buildActivity(MainActivity::class.java).setup()
+        val screen = controller.get()
+        val label = screen.view<TextView>(R.id.sendTargetLabel)
+        waitFor("first device picked") { label.shown() == "Send to Laptop" }
+
+        val peers = screen.view<RecyclerView>(R.id.peersRecycler)
+        peers.waitForRows(2)
+        (0 until peers.childCount)
+            .map(peers::getChildAt)
+            .first { it.findViewById<TextView>(R.id.peerName).shown() == "PC" }
+            .findViewById<View>(R.id.peerCard)
+            .performClick()
+        waitFor("picked device") { label.shown() == "Send to PC" }
+        screen.view<View>(R.id.navActivity).performClick()
+        shadowOf(Looper.getMainLooper()).idle()
+        assertTrue(screen.view<View>(R.id.tabActivity).isShown)
+
+        val recreated = controller.recreate().get()
+        shadowOf(Looper.getMainLooper()).idle()
+
+        assertFalse(recreated.isFinishing)
+        assertTrue(recreated.view<View>(R.id.tabActivity).isShown)
+        assertFalse(recreated.view<View>(R.id.tabDevices).isShown)
+        waitFor("picked device") { recreated.view<TextView>(R.id.sendTargetLabel).shown() == "Send to PC" }
+        recreated.finish()
+    }
+
+    @Test
     fun unpairingAsksFirst() {
         val computer = pairedComputer("PC")
         val list = File(app.filesDir, "photo-backup-${computer.fingerprint.lowercase()}.txt")

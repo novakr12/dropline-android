@@ -84,6 +84,12 @@ internal class DroplineInbound(private val host: DroplineEngine) {
         }
 
         private suspend fun onPairRequest(msg: JSONObject) {
+            // Refuse a flood before spending a nonce and an SAS on it; the user only ever sees
+            // MAX_PENDING_APPROVALS prompts, and only one per device.
+            if (trusted == null && !host.canAcceptApproval(peerFp)) {
+                send(pairResponse(false, "busy with other pairing requests"))
+                return
+            }
             val name = msg.optString("name", remoteHost.ifBlank { "Device" })
             val os = OsKind.parse(msg.optString("os"))
             val port = msg.optInt("port", DroplineConstants.DEFAULT_PORT)

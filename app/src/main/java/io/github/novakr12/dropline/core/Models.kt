@@ -288,15 +288,37 @@ fun reserveFile(dir: File, name: String): File {
         .first { it.createNewFile() }
 }
 
+private val WINDOWS_RESERVED_STEMS: Set<String> = buildSet {
+    addAll(listOf("CON", "PRN", "AUX", "NUL"))
+    for (n in 1..9) {
+        add("COM$n")
+        add("LPT$n")
+    }
+}
+
+private fun isWindowsReservedName(segment: String): Boolean {
+    val stem = segment.substringBefore('.').trimEnd().uppercase(Locale.ROOT)
+    return stem in WINDOWS_RESERVED_STEMS
+}
+
+/**
+ * Turns a relative path advertised by a peer into something safe to write under a receive folder,
+ * matching `dropline-core`: no absolute paths, no `..`, no Windows device names, and no trailing
+ * dots or spaces (which Windows would silently drop) in any segment.
+ */
 fun sanitizeRelPath(raw: String): String? {
     if (raw.isEmpty() || raw.contains('\u0000')) return null
     val normalized = raw.replace('\\', '/')
     if (normalized.startsWith('/')) return null
     val parts = mutableListOf<String>()
     for (seg in normalized.split('/')) {
-        if (seg.isEmpty() || seg == ".") continue
-        if (seg == "..") return null
-        parts.add(seg.replace(':', '_'))
+        if (seg.isEmpty()) continue
+        // Windows drops trailing dots and spaces, so ".. " would become ".." there: refuse instead.
+        val trimmed = seg.trimEnd('.', ' ')
+        if (trimmed == ".") continue
+        if (trimmed == "..") return null
+        if (trimmed.isBlank() || isWindowsReservedName(trimmed)) return null
+        parts.add(trimmed.replace(':', '_'))
     }
     return if (parts.isEmpty()) null else parts.joinToString("/")
 }
