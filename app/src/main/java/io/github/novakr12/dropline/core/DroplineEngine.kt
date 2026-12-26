@@ -176,15 +176,17 @@ class DroplineEngine(
     }
 
     /** Updates config and returns true if the device name changed (caller should restart NSD). */
-    fun updateConfig(cfg: AppConfig): Boolean {
+    fun updateConfig(cfg: AppConfig, quiet: Boolean = false): Boolean {
         val prev = _config.value
         val nameChanged = prev.deviceName != cfg.deviceName
         val portChanged = prev.port != cfg.port && portOverride == null
         _config.value = cfg
         storage.saveConfig(cfg)
-        _notices.tryEmit(
-            if (portChanged) "Settings saved (restart to apply port change)" else "Settings saved"
-        )
+        if (!quiet) {
+            _notices.tryEmit(
+                if (portChanged) "Settings saved (restart to apply port change)" else "Settings saved"
+            )
+        }
         return nameChanged
     }
 
@@ -349,15 +351,17 @@ class DroplineEngine(
     private suspend fun sendToPaired(
         peerFp: String,
         opName: String,
+        stop: Job = Job(),
         write: (OutputStream) -> Unit,
     ): Pair<String, LinkKind> {
         val paired = synchronized(lock) { trustedByFp.containsKey(peerFp.lowercase(Locale.ROOT)) }
         check(paired) { "Pair with this device first" }
-        val guard = SocketGuard(stallTimeoutMs)
+        val guard = SocketGuard(stallTimeoutMs, stop)
         return guard.run {
             val (peerName, sock, link) = connectVerified(peerFp, guard)
             sock.use {
                 write(guard.outputOf(it))
+                guard.allSent = true
                 expectAck(it, opName)
             }
             peerName to link
@@ -477,14 +481,18 @@ class DroplineEngine(
         files: List<OutgoingFile>,
         backup: Boolean = false,
         batch: Batch? = null,
+        stop: Job = Job(),
         report: (TransferProgress) -> Unit = { _transfer.value = it },
     ): List<String> = withContext(Dispatchers.IO) {
         require(files.isNotEmpty()) { "No files selected" }
         val (peerName, _) = resolveEndpoints(peerFp)
         val transferId = "${java.lang.Long.toHexString(System.currentTimeMillis())}-${nextId.getAndIncrement()}"
-        val guard = SocketGuard(stallTimeoutMs)
+        val guard = SocketGuard(stallTimeoutMs, stop)
         try {
             guard.run { sendFilesInner(peerFp, files, transferId, peerName, backup, batch, guard, report) }
+        } catch (e: StoppedException) {
+            _transfer.update { shown -> shown?.takeIf { it.transferId != transferId } }
+            throw e
         } catch (e: Throwable) {
             if (!backup) {
                 report(
@@ -528,7 +536,7 @@ class DroplineEngine(
         var totalBytes = 0L
         for (f in files) {
             val safeName = sanitizeRelPath(f.name) ?: throw IllegalArgumentException("Invalid file name: ${f.name}")
-            val (size, sha) = f.openInput().use { DroplineProtocol.hashStream(it) }
+            val (size, sha) = f.openInput().use { DroplineProtocol.hashStream(it, guard::checkOpen) }
             totalBytes += size
             metas.add(FileMeta(safeName, size, sha))
         }
@@ -563,6 +571,7 @@ class DroplineEngine(
                 try {
                     val sendError = runCatching {
                         sendFileContents(out, files, metas, transferId, peerName, report) { reply.isCompleted }
+                        guard.allSent = true
                     }.exceptionOrNull()
                     val patience = when {
                         sendError != null -> FAILURE_REASON_TIMEOUT_MS
@@ -666,19 +675,19 @@ class DroplineEngine(
         link
     }
 
-    suspend fun sendUrl(peerFp: String, url: String): LinkKind = withContext(Dispatchers.IO) {
+    suspend fun sendUrl(peerFp: String, url: String, stop: Job = Job()): LinkKind = withContext(Dispatchers.IO) {
         val clean = validateOpenUrl(url) ?: throw IllegalArgumentException("Only http:// and https:// URLs are allowed")
-        val (peerName, link) = sendToPaired(peerFp, "URL push") {
+        val (peerName, link) = sendToPaired(peerFp, "URL push", stop) {
             DroplineProtocol.writeEnvelope(it, DroplineProtocol.openUrl(clean))
         }
         emitActivity(peerName, ActivityKind.URL_SENT, clean, "via ${link.label}")
         link
     }
 
-    suspend fun sendNote(peerFp: String, text: String): LinkKind = withContext(Dispatchers.IO) {
+    suspend fun sendNote(peerFp: String, text: String, stop: Job = Job()): LinkKind = withContext(Dispatchers.IO) {
         val clean = text.trim()
         require(clean.isNotEmpty()) { "Note is empty" }
-        val (peerName, link) = sendToPaired(peerFp, "Note push") {
+        val (peerName, link) = sendToPaired(peerFp, "Note push", stop) {
             DroplineProtocol.writeEnvelope(it, DroplineProtocol.notePush(clean))
         }
         emitActivity(peerName, ActivityKind.NOTE_SENT, clean, "via ${link.label}")

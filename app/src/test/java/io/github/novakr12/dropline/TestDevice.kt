@@ -7,8 +7,21 @@ import io.github.novakr12.dropline.core.ReceivedFileHandle
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.withTimeout
 import java.io.File
+import java.net.BindException
 import java.nio.file.Files
 import java.util.concurrent.CopyOnWriteArrayList
+
+fun <T> whenPortIsFree(open: () -> T): T {
+    val end = System.currentTimeMillis() + 10_000
+    while (true) {
+        try {
+            return open()
+        } catch (e: BindException) {
+            if (System.currentTimeMillis() > end) throw e
+            Thread.sleep(10)
+        }
+    }
+}
 
 class TestDevice(name: String) : DroplineCallbacks {
     private val root = Files.createTempDirectory("dropline-device").toFile()

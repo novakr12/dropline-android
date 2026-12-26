@@ -19,6 +19,7 @@ import io.github.novakr12.dropline.core.PeerEndpoint
 import io.github.novakr12.dropline.core.PeerStorage
 import io.github.novakr12.dropline.core.PhotoBackup
 import io.github.novakr12.dropline.core.ReceivedFileHandle
+import io.github.novakr12.dropline.core.StoppedException
 import io.github.novakr12.dropline.core.photoFolder
 import io.github.novakr12.dropline.core.removeAbandonedParts
 import io.github.novakr12.dropline.core.reserveFile
@@ -26,6 +27,8 @@ import io.github.novakr12.dropline.core.sha256Hex
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.async
 import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.first
@@ -49,7 +52,9 @@ import java.io.FileOutputStream
 import java.io.IOException
 import java.io.InputStream
 import java.io.OutputStream
-import java.net.BindException
+import java.net.InetAddress
+import java.net.ServerSocket
+import java.net.Socket
 import java.nio.file.Files
 import java.security.Security
 import javax.net.ssl.SSLSocket
@@ -407,14 +412,7 @@ class TransferTest {
         val port = receiver.listeningPort
         receiver.stop()
         val tls = DroplineTls.createSslContext(receiver.identity)
-        val server = withTimeout(5_000L) {
-            var opened = runCatching { DroplineTls.createServerSocket(tls, "127.0.0.1", port) }
-            while (opened.exceptionOrNull() is BindException) {
-                delay(10L)
-                opened = runCatching { DroplineTls.createServerSocket(tls, "127.0.0.1", port) }
-            }
-            opened.getOrThrow()
-        }
+        val server = whenPortIsFree { DroplineTls.createServerSocket(tls, "127.0.0.1", port) }
         val worker = thread {
             runCatching {
                 while (true) {
@@ -481,6 +479,103 @@ class TransferTest {
             assertEquals("Stopped. 0 of 1 backed up.", backup.state.value?.message)
         }
         stuck.await().close()
+    }
+
+    private suspend fun CoroutineScope.assertStops(running: suspend () -> Unit, send: suspend (Job) -> Any) {
+        val stop = Job()
+        val result = async(Dispatchers.IO) { runCatching { send(stop) } }
+        withTimeout(20_000L) { running() }
+        stop.complete()
+        val error = withTimeout(5_000L) { result.await() }.exceptionOrNull()
+        assertTrue("$error", error is StoppedException)
+    }
+
+    @Test
+    fun aSendCanBeStoppedWhileTheReceiverIsStuck() = runBlocking {
+        pair()
+        val computer = receiver.identity.fingerprint
+        val phone = senderWithAndroidTls()
+        for (file in listOf(OutgoingFile("movie.mkv", ::endlessInput), OutgoingFile("a.txt") { "x".byteInputStream() })) {
+            val stuck = CompletableDeferred<SSLSocket>()
+            withFakeReceiver({ stuck.complete(it) }) {
+                assertStops({ stuck.await(); delay(500L) }) { phone.sendFiles(computer, listOf(file), stop = it) }
+                assertEquals(null, phone.transfer.value)
+            }
+            stuck.await().close()
+        }
+    }
+
+    @Test
+    fun aSendCanBeStoppedBeforeTheReceiverAccepts() = runBlocking {
+        pair()
+        receiver.updateConfig(receiver.config.value.copy(autoAcceptPaired = false))
+        val computer = receiver.identity.fingerprint
+        val file = { name: String -> listOf(OutgoingFile(name) { name.byteInputStream() }) }
+
+        assertStops({ receiver.pending.first { it.isNotEmpty() } }) { sender.sendFiles(computer, file("stopped.txt"), stop = it) }
+        assertEquals(null, sender.transfer.value)
+        receiver.respondRequest(receiver.pending.value.single().id, true)
+
+        val approval = launch { receiver.respondRequest(receiver.pending.first { it.isNotEmpty() }.first().id, true) }
+        sender.sendFiles(computer, file("next.txt"))
+        approval.join()
+        assertEquals(listOf("next.txt"), downloads.list()!!.toList())
+    }
+
+    @Test
+    fun aSendCanBeStoppedWhileConnecting() = runBlocking {
+        pair()
+        val computer = receiver.identity.fingerprint
+        val port = receiver.listeningPort
+        receiver.stop()
+        val phone = senderWithAndroidTls()
+        val file = OutgoingFile("a.txt") { "x".byteInputStream() }
+        whenPortIsFree { ServerSocket(port, 50, InetAddress.getByName("127.0.0.1")) }.use { silent ->
+            val accepted = mutableListOf<Socket>()
+            val connected: suspend () -> Unit = { withContext(Dispatchers.IO) { accepted += silent.accept() } }
+            assertStops(connected) { phone.sendFiles(computer, listOf(file), stop = it) }
+            assertStops(connected) { phone.sendNote(computer, "hi", it) }
+            assertStops(connected) { phone.sendUrl(computer, "https://example.com", it) }
+            accepted.forEach { it.close() }
+        }
+    }
+
+    @Test
+    fun aSendCanBeStoppedWhileTheFileIsPrepared() = runBlocking {
+        pair()
+        val reading = CompletableDeferred<Unit>()
+        val slow = OutgoingFile("slow.bin") {
+            object : InputStream() {
+                private var left = 1_000
+                override fun read(): Int = throw UnsupportedOperationException()
+                override fun read(b: ByteArray, off: Int, len: Int): Int {
+                    reading.complete(Unit)
+                    Thread.sleep(10L)
+                    return if (left-- > 0) len else -1
+                }
+            }
+        }
+
+        assertStops({ reading.await() }) { sender.sendFiles(receiver.identity.fingerprint, listOf(slow), stop = it) }
+    }
+
+    @Test
+    fun aStopAfterEverythingArrivedStillCountsAsSent() = runBlocking {
+        pair()
+        val stop = Job()
+        val confirmAfterStop = { socket: SSLSocket ->
+            DroplineProtocol.readExact(socket.inputStream, 1)
+            Thread.sleep(300L)
+            stop.complete()
+            Thread.sleep(300L)
+            DroplineProtocol.writeEnvelope(socket.outputStream, DroplineProtocol.fileComplete("", true, listOf("saved")))
+        }
+        withFakeReceiver(confirmAfterStop) {
+            val file = OutgoingFile("a.txt") { "x".byteInputStream() }
+            assertEquals(listOf("saved"), sender.sendFiles(receiver.identity.fingerprint, listOf(file), stop = stop))
+        }
+        assertEquals(true to null, sender.transfer.value?.let { it.finished to it.error })
+        assertEquals(1, sender.activity.value.count { it.kind == ActivityKind.FILE_SENT })
     }
 
     @Test

@@ -197,12 +197,13 @@ object DroplineProtocol {
         return out
     }
 
-    fun hashStream(input: InputStream): Pair<Long, String> {
+    fun hashStream(input: InputStream, onChunk: () -> Unit = {}): Pair<Long, String> {
         val digest = MessageDigest.getInstance("SHA-256")
         val buf = ByteArray(DroplineConstants.CHUNK_SIZE)
         var total = 0L
         while (true) {
             val n = input.read(buf)
+            onChunk()
             if (n <= 0) break
             digest.update(buf, 0, n)
             total += n

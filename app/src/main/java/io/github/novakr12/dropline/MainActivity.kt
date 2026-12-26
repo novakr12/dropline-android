@@ -245,10 +245,7 @@ class MainActivity : AppCompatActivity() {
                 val target = peer.primaryHost()
                 if (target != null) pairWith(target, peer.name) else showToast("No address for ${peer.name}", true)
             },
-            onUnpair = { peer ->
-                engine.unpair(peer.fingerprint)
-                app.photoBackup.forget(peer.fingerprint)
-            },
+            onUnpair = ::confirmUnpair,
         )
         peersRecycler.layoutManager = LinearLayoutManager(this)
         peersRecycler.adapter = peerAdapter
@@ -366,6 +363,17 @@ class MainActivity : AppCompatActivity() {
         bgCheck.isChecked = initialCfg.receiveInBackground
         updatesCheck.isChecked = initialCfg.checkForUpdates
 
+        autoAcceptCheck.setOnCheckedChangeListener { _, on ->
+            engine.updateConfig(engine.config.value.copy(autoAcceptPaired = on), quiet = true)
+        }
+        bgCheck.setOnCheckedChangeListener { _, on ->
+            engine.updateConfig(engine.config.value.copy(receiveInBackground = on), quiet = true)
+            if (on) app.startReceiverService() else app.stopReceiverServiceIfUnused()
+        }
+        updatesCheck.setOnCheckedChangeListener { _, on ->
+            engine.updateConfig(engine.config.value.copy(checkForUpdates = on), quiet = true)
+        }
+
         findViewById<View>(R.id.btnSaveSettings).setOnClickListener {
             val port = portInput.text.toString().trim().toIntOrNull()?.takeIf { it in 1..65535 }
             if (port == null) {
@@ -375,13 +383,9 @@ class MainActivity : AppCompatActivity() {
             val updated = engine.config.value.copy(
                 deviceName = nameInput.text.toString().trim().ifBlank { "Android" },
                 port = port,
-                autoAcceptPaired = autoAcceptCheck.isChecked,
-                receiveInBackground = bgCheck.isChecked,
-                checkForUpdates = updatesCheck.isChecked,
             )
             val nameChanged = engine.updateConfig(updated)
             if (nameChanged) app.nsd.restart()
-            if (updated.receiveInBackground) app.startReceiverService() else app.stopReceiverServiceIfUnused()
             updateLocalPairCard()
             headerSubtitle.text = updated.deviceName
         }
@@ -615,6 +619,24 @@ class MainActivity : AppCompatActivity() {
                 .setItems(computers.map { it.name }.toTypedArray()) { _, i -> requestBackup(computers[i].fingerprint) }
                 .show()
         }
+    }
+
+    private fun confirmUnpair(peer: DiscoveredPeer) {
+        AlertDialog.Builder(this)
+            .setTitle("Unpair ${peer.name.take(60)}?")
+            .setMessage(
+                if (app.photoBackup.hasHistory(peer.fingerprint)) {
+                    "This also erases the list of photos already backed up to it."
+                } else {
+                    null
+                }
+            )
+            .setPositiveButton("Unpair") { _, _ ->
+                engine.unpair(peer.fingerprint)
+                app.photoBackup.forget(peer.fingerprint)
+            }
+            .setNegativeButton("Cancel", null)
+            .show()
     }
 
     private fun requestBackup(peerFp: String) {

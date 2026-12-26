@@ -62,7 +62,7 @@
 
         <activity
             android:name=".ShareReceiverActivity"
-            android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboardHidden"
+            android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboardHidden|uiMode|density|fontScale|locale|layoutDirection"
             android:exported="true"
             android:excludeFromRecents="true"
             android:label="@string/app_name"

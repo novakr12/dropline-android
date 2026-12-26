@@ -758,6 +758,7 @@
                         android:layout_height="wrap_content"
                         android:layout_marginTop="8dp"
                         android:buttonTint="@color/dl_accent"
+                        android:saveEnabled="false"
                         android:text="Auto-accept files from paired devices"
                         android:textColor="@color/dl_text"
                         android:textSize="12sp" />
@@ -767,6 +768,7 @@
                         android:layout_width="match_parent"
                         android:layout_height="wrap_content"
                         android:buttonTint="@color/dl_accent"
+                        android:saveEnabled="false"
                         android:text="Keep receiving in background"
                         android:textColor="@color/dl_text"
                         android:textSize="12sp" />
@@ -776,6 +778,7 @@
                         android:layout_width="match_parent"
                         android:layout_height="wrap_content"
                         android:buttonTint="@color/dl_accent"
+                        android:saveEnabled="false"
                         android:text="Check for updates once a day"
                         android:textColor="@color/dl_text"
                         android:textSize="12sp" />

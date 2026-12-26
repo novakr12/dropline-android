@@ -15,9 +15,11 @@ import androidx.lifecycle.lifecycleScope
 import androidx.recyclerview.widget.LinearLayoutManager
 import androidx.recyclerview.widget.RecyclerView
 import io.github.novakr12.dropline.core.DiscoveredPeer
+import io.github.novakr12.dropline.core.StoppedException
 import io.github.novakr12.dropline.core.validateOpenUrl
 import io.github.novakr12.dropline.ui.resolveDisplayName
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
 
 class ShareReceiverActivity : AppCompatActivity() {
@@ -26,12 +28,19 @@ class ShareReceiverActivity : AppCompatActivity() {
     private var sharedUris: List<Uri> = emptyList()
     private var sharedText: String? = null
     private var sending = false
+    private var stop = Job()
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         setContentView(R.layout.activity_share_receiver)
 
-        findViewById<View>(R.id.btnShareClose).setOnClickListener { finish() }
+        findViewById<View>(R.id.btnShareClose).setOnClickListener {
+            if (sending && stop.complete()) {
+                findViewById<TextView>(R.id.shareTitle).setText(R.string.share_stopping)
+            } else {
+                finish()
+            }
+        }
         extractPayload(intent)
 
         val subtitle = findViewById<TextView>(R.id.shareSubtitle)
@@ -82,6 +91,8 @@ class ShareReceiverActivity : AppCompatActivity() {
     private fun sendTo(peer: DiscoveredPeer) {
         if (sending) return
         sending = true
+        stop = Job()
+        findViewById<TextView>(R.id.btnShareClose).setText(R.string.share_cancel)
         val title = findViewById<TextView>(R.id.shareTitle)
         val subtitle = findViewById<TextView>(R.id.shareSubtitle)
         val progress = findViewById<ProgressBar>(R.id.shareProgress)
@@ -95,7 +106,7 @@ class ShareReceiverActivity : AppCompatActivity() {
             val result = runCatching {
                 when {
                     sharedUris.isNotEmpty() -> {
-                        (application as DroplineApp).sendUris(peer.fingerprint, sharedUris) {
+                        (application as DroplineApp).sendUris(peer.fingerprint, sharedUris, stop) {
                             lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)
                         }
                         "Sent"
@@ -104,17 +115,18 @@ class ShareReceiverActivity : AppCompatActivity() {
                         val txt = sharedText.orEmpty().trim()
                         val validUrl = validateOpenUrl(txt)
                         if (validUrl != null) {
-                            engine.sendUrl(peer.fingerprint, validUrl)
+                            engine.sendUrl(peer.fingerprint, validUrl, stop)
                             "Link opened"
                         } else {
-                            engine.sendNote(peer.fingerprint, txt)
+                            engine.sendNote(peer.fingerprint, txt, stop)
                             "Note sent"
                         }
                     }
                 }
-            }
+            }.recoverCatching { if (it is StoppedException) "Stopped" else throw it }
             val error = result.exceptionOrNull()
             if (error is CancellationException) throw error
+            stop.complete()
             progress.visibility = View.GONE
             result.onSuccess {
                 title.text = it

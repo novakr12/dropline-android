@@ -8,7 +8,9 @@ import android.content.ClipDescription
 import android.content.ClipboardManager
 import android.content.DialogInterface
 import android.content.Intent
+import android.content.res.Configuration
 import android.net.Uri
+import android.os.Bundle
 import android.os.Looper
 import android.os.PersistableBundle
 import android.view.View
@@ -50,12 +52,16 @@ import org.robolectric.Robolectric
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.RuntimeEnvironment
 import org.robolectric.Shadows.shadowOf
+import org.robolectric.android.controller.ActivityController
 import org.robolectric.annotation.Config
 import org.robolectric.annotation.GraphicsMode
 import org.robolectric.shadows.ShadowDialog
+import org.robolectric.shadows.ShadowPowerManager
 import org.robolectric.shadows.ShadowToast
 import java.io.ByteArrayInputStream
 import java.io.File
+import java.net.InetAddress
+import java.net.ServerSocket
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 
@@ -162,6 +168,108 @@ class ScreenTest {
 
         val expected = AppConfig("My Phone", 43430, autoAcceptPaired = false, receiveInBackground = false, checkForUpdates = false)
         assertEquals(expected, PeerStorage(app.filesDir).loadConfig(""))
+    }
+
+    @Test
+    fun switchesAreSavedAtOnceWithoutTheTypedNameAndPort() {
+        val screen = openWithLatest(BuildConfig.VERSION_NAME)
+        assertFalse(File(app.filesDir, "config.json").exists())
+        val before = app.engine.config.value
+        screen.view<EditText>(R.id.settingName).setText("Half")
+        screen.view<EditText>(R.id.settingPort).setText("1")
+        val autoAccept = screen.view<CheckBox>(R.id.checkAutoAccept)
+        autoAccept.performClick()
+        assertEquals(before.copy(autoAcceptPaired = false), PeerStorage(app.filesDir).loadConfig(""))
+        screen.view<CheckBox>(R.id.checkBackground).performClick()
+        assertEquals(
+            before.copy(autoAcceptPaired = false, receiveInBackground = false),
+            PeerStorage(app.filesDir).loadConfig(""),
+        )
+        screen.view<CheckBox>(R.id.checkUpdates).performClick()
+        assertEquals(
+            before.copy(autoAcceptPaired = false, receiveInBackground = false, checkForUpdates = false),
+            PeerStorage(app.filesDir).loadConfig(""),
+        )
+        repeat(3) { autoAccept.performClick() }
+        assertTrue(PeerStorage(app.filesDir).loadConfig("").autoAcceptPaired)
+        shadowOf(Looper.getMainLooper()).idle()
+        assertFalse(screen.view<View>(R.id.toastBar).isShown)
+        screen.finish()
+    }
+
+    @Test
+    fun backgroundSwitchStopsAndStartsTheReceiver() {
+        val screen = openWithLatest(BuildConfig.VERSION_NAME)
+        app.onReceiverServiceRunning()
+        shadowOf(app).clearStartedServices()
+        val bgCheck = screen.view<CheckBox>(R.id.checkBackground)
+        bgCheck.performClick()
+        assertEquals(DroplineService::class.java.name, shadowOf(app).nextStoppedService.component?.className)
+        assertEquals(null, shadowOf(app).nextStartedService)
+        bgCheck.performClick()
+        assertEquals(DroplineService::class.java.name, shadowOf(app).nextStartedService.component?.className)
+        screen.finish()
+    }
+
+    @Test
+    fun reopeningTheScreenKeepsTheCurrentSwitches() {
+        File(app.filesDir, "update-check").writeText(BuildConfig.VERSION_NAME)
+        val controller = Robolectric.buildActivity(MainActivity::class.java).setup()
+        controller.get().view<EditText>(R.id.settingName).setText("Half")
+        val state = Bundle()
+        controller.saveInstanceState(state).pause().stop().destroy()
+        val changed = app.engine.config.value.copy(
+            autoAcceptPaired = false,
+            receiveInBackground = false,
+            checkForUpdates = false,
+        )
+        app.engine.updateConfig(changed)
+        val screen = Robolectric.buildActivity(MainActivity::class.java).setup(state).get()
+        assertEquals("Half", screen.view<EditText>(R.id.settingName).shown())
+        assertFalse(screen.view<CheckBox>(R.id.checkAutoAccept).isChecked)
+        assertFalse(screen.view<CheckBox>(R.id.checkBackground).isChecked)
+        assertFalse(screen.view<CheckBox>(R.id.checkUpdates).isChecked)
+        assertEquals(changed, app.engine.config.value)
+        screen.finish()
+    }
+
+    @Test
+    fun unpairingAsksFirst() {
+        val computer = pairedComputer("PC")
+        val list = File(app.filesDir, "photo-backup-${computer.fingerprint.lowercase()}.txt")
+        val screen = openWithLatest(BuildConfig.VERSION_NAME)
+        val peers = screen.view<RecyclerView>(R.id.peersRecycler)
+        peers.waitForRows(1)
+
+        fun askToUnpair(): AlertDialog {
+            peers.getChildAt(0).findViewById<View>(R.id.peerAction2).performClick()
+            return openDialog()
+        }
+
+        val first = askToUnpair()
+        assertEquals("Unpair PC?", first.findViewById<TextView>(androidx.appcompat.R.id.alertTitle)?.shown())
+        val message = first.findViewById<TextView>(android.R.id.message)
+        assertTrue(message == null || message.text.isEmpty())
+        first.getButton(DialogInterface.BUTTON_NEGATIVE).performClick()
+        shadowOf(Looper.getMainLooper()).idle()
+        assertEquals(1, app.engine.trustedPeersSnapshot().size)
+
+        list.writeText("a.jpg\n")
+        val second = askToUnpair()
+        assertEquals(
+            "This also erases the list of photos already backed up to it.",
+            second.findViewById<TextView>(android.R.id.message)?.shown(),
+        )
+        second.getButton(DialogInterface.BUTTON_NEGATIVE).performClick()
+        shadowOf(Looper.getMainLooper()).idle()
+        assertEquals(1, app.engine.trustedPeersSnapshot().size)
+        assertTrue(list.exists())
+
+        val third = askToUnpair()
+        third.getButton(DialogInterface.BUTTON_POSITIVE).performClick()
+        waitFor("unpairing") { app.engine.trustedPeersSnapshot().isEmpty() }
+        assertFalse(list.exists())
+        screen.finish()
     }
 
     @Test
@@ -294,6 +402,67 @@ class ScreenTest {
                 it.extras.getCharSequence(Notification.EXTRA_TEXT).toString() == "Sent 1 file(s)"
             }
         }
+    }
+
+    @Test
+    fun cancelStopsAFileThatIsBeingShared() {
+        val computer = pairedComputer("PC")
+        val asking = computer.engine.config.value.copy(autoAcceptPaired = false)
+        computer.engine.updateConfig(asking)
+
+        val window = shareFile("staying.txt")
+        waitFor("offer") { computer.engine.pending.value.size == 1 }
+        val night = Configuration(app.resources.configuration)
+        night.uiMode = Configuration.UI_MODE_TYPE_NORMAL or Configuration.UI_MODE_NIGHT_YES
+        val staying = window.configurationChange(night).get()
+        staying.view<View>(R.id.btnShareClose).performClick()
+        waitFor("stop") { staying.view<TextView>(R.id.shareTitle).shown() == "Stopped" }
+        shadowOf(Looper.getMainLooper()).idleFor(1, TimeUnit.SECONDS)
+        assertTrue(staying.isFinishing)
+        assertEquals(null, app.engine.transfer.value)
+
+        val reading = CountDownLatch(1)
+        val screenClosed = CountDownLatch(1)
+        val leaving = shareFile("leaving.txt") {
+            reading.countDown()
+            check(screenClosed.await(30, TimeUnit.SECONDS))
+        }
+        waitFor("file to be opened") { reading.count == 0L }
+        leaving.get().view<View>(R.id.btnShareClose).performClick()
+        leaving.pause().stop().destroy()
+        screenClosed.countDown()
+        waitFor("released wake lock") { !ShadowPowerManager.getLatestWakeLock().isHeld }
+        assertEquals(null, app.engine.transfer.value)
+
+        computer.engine.respondRequest(computer.engine.pending.value.single().id, true)
+        computer.engine.updateConfig(asking.copy(autoAcceptPaired = true))
+        val next = shareFile("next.txt").get()
+        waitFor("sent file") { next.view<TextView>(R.id.shareTitle).shown() == "Sent" }
+        assertEquals(listOf("next.txt"), computer.downloads.list()!!.toList())
+        val notifications = shadowOf(app.getSystemService(NotificationManager::class.java)).allNotifications
+        val texts = notifications.map { it.extras.getCharSequence(Notification.EXTRA_TEXT).toString() }
+        assertEquals(listOf("Paired with PC"), texts.filter { "Sent" in it || "Stopped" in it || "Paired" in it })
+    }
+
+    @Test
+    fun cancelStopsSharedTextButNotWhenItWasAlreadySent() {
+        val computer = pairedComputer("PC")
+        val sent = share("buy milk")
+        waitFor("sent note") { sent.view<TextView>(R.id.shareTitle).shown() == "Note sent" }
+        sent.view<View>(R.id.btnShareClose).performClick()
+        assertTrue(sent.isFinishing)
+        assertEquals("Note sent", sent.view<TextView>(R.id.shareTitle).shown())
+
+        val port = computer.engine.listeningPort
+        computer.engine.stop()
+        whenPortIsFree { ServerSocket(port, 50, InetAddress.getByName("127.0.0.1")) }.use {
+            val stopped = share("call mum")
+            stopped.view<View>(R.id.btnShareClose).performClick()
+            waitFor("stop") { stopped.view<TextView>(R.id.shareTitle).shown() == "Stopped" }
+            shadowOf(Looper.getMainLooper()).idleFor(1, TimeUnit.SECONDS)
+            assertTrue(stopped.isFinishing)
+        }
+        assertEquals(listOf("buy milk"), computer.notes.toList())
     }
 
     @Test
@@ -444,15 +613,23 @@ class ScreenTest {
         Intent(Intent.ACTION_PROCESS_TEXT).putExtra(Intent.EXTRA_PROCESS_TEXT, text),
     ).setup().get()
 
-    private fun share(text: String): ShareReceiverActivity {
-        val screen = Robolectric.buildActivity(
-            ShareReceiverActivity::class.java,
-            Intent(Intent.ACTION_SEND).putExtra(Intent.EXTRA_TEXT, text),
-        ).setup().get()
-        val recycler = screen.view<RecyclerView>(R.id.sharePeersRecycler)
+    private fun share(text: String) = share(Intent(Intent.ACTION_SEND).putExtra(Intent.EXTRA_TEXT, text)).get()
+
+    private fun shareFile(name: String, onOpen: () -> Unit = {}): ActivityController<ShareReceiverActivity> {
+        val uri = Uri.parse("content://files/$name")
+        shadowOf(app.contentResolver).registerInputStreamSupplier(uri) {
+            onOpen()
+            name.byteInputStream()
+        }
+        return share(Intent(Intent.ACTION_SEND).putExtra(Intent.EXTRA_STREAM, uri))
+    }
+
+    private fun share(intent: Intent): ActivityController<ShareReceiverActivity> {
+        val controller = Robolectric.buildActivity(ShareReceiverActivity::class.java, intent).setup()
+        val recycler = controller.get().view<RecyclerView>(R.id.sharePeersRecycler)
         waitFor("peer row") { recycler.childCount == 1 }
         recycler.getChildAt(0).performClick()
-        return screen
+        return controller
     }
 
     private fun openDialog(): AlertDialog {

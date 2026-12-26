@@ -1,6 +1,7 @@
 package io.github.novakr12.dropline.core
 
 import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
@@ -9,7 +10,9 @@ import java.io.OutputStream
 import java.net.Socket
 import java.net.SocketTimeoutException
 
-class SocketGuard(private val stallTimeoutMs: Long) {
+class StoppedException : Exception("Stopped")
+
+class SocketGuard(private val stallTimeoutMs: Long, private val stop: Job = Job()) {
     private var socket: Socket? = null
     private var closed = false
 
@@ -18,6 +21,12 @@ class SocketGuard(private val stallTimeoutMs: Long) {
 
     @Volatile
     private var writingSince: Long? = null
+
+    @Volatile
+    private var stopped = false
+
+    @Volatile
+    var allSent = false
 
     suspend fun <T> run(work: suspend () -> T): T = coroutineScope {
         val watchdog = launch(start = CoroutineStart.UNDISPATCHED) {
@@ -31,19 +40,29 @@ class SocketGuard(private val stallTimeoutMs: Long) {
                 close()
             }
         }
+        val stopper = launch(start = CoroutineStart.UNDISPATCHED) {
+            stop.join()
+            if (allSent) delay(CONFIRM_GRACE_MS)
+            stopped = true
+            close()
+        }
         try {
             work()
         } catch (e: Throwable) {
             ensureActive()
-            throw e
+            throw if (stopped) StoppedException() else e
         } finally {
+            stopper.cancel()
             watchdog.cancel()
         }
     }
 
     @Synchronized
+    fun checkOpen() = check(!closed) { "Stopped" }
+
+    @Synchronized
     fun track(sock: Socket) {
-        check(!closed) { "Stopped" }
+        checkOpen()
         socket = sock
     }
 
@@ -75,5 +94,9 @@ class SocketGuard(private val stallTimeoutMs: Long) {
 
             override fun flush() = out.flush()
         }
+    }
+
+    companion object {
+        private const val CONFIRM_GRACE_MS = 2_000L
     }
 }

@@ -58,6 +58,8 @@ class PhotoBackup(
     private val _state = MutableStateFlow<BackupState?>(null)
     val state: StateFlow<BackupState?> = _state.asStateFlow()
 
+    fun hasHistory(peerFp: String): Boolean = doneFile(peerFp).exists()
+
     fun forget(peerFp: String) {
         doneFile(peerFp).delete()
     }

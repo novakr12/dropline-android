@@ -34,6 +34,7 @@ import io.github.novakr12.dropline.core.PendingKind
 import io.github.novakr12.dropline.core.PendingRequest
 import io.github.novakr12.dropline.core.PhotoBackup
 import io.github.novakr12.dropline.core.ReceivedFileHandle
+import io.github.novakr12.dropline.core.StoppedException
 import io.github.novakr12.dropline.core.TransferDirection
 import io.github.novakr12.dropline.core.TransferProgress
 import io.github.novakr12.dropline.core.clipTargets
@@ -148,6 +149,7 @@ class DroplineApp : Application(), DroplineCallbacks {
     suspend fun sendUris(
         peerFp: String,
         uris: List<Uri>,
+        stop: Job = Job(),
         senderVisible: () -> Boolean = { windowVisible },
     ): List<String> {
         uris.forEach { uri ->
@@ -163,7 +165,7 @@ class DroplineApp : Application(), DroplineCallbacks {
                                 ?: throw IllegalStateException("Cannot read selected file")
                         }
                     }
-                    engine.sendFiles(peerFp, files)
+                    engine.sendFiles(peerFp, files, stop = stop)
                 }
             } finally {
                 uris.forEach { uri ->
@@ -174,9 +176,10 @@ class DroplineApp : Application(), DroplineCallbacks {
             }
         }
         appScope.launch {
-            val outcome = runCatching { sending.await() }
-                .fold({ "Sent ${it.size} file(s)" }, { it.message ?: "Send failed" })
-            if (!senderVisible()) postNotification("Dropline", outcome)
+            val result = runCatching { sending.await() }
+            if (senderVisible() || result.exceptionOrNull() is StoppedException) return@launch
+            val outcome = result.fold({ "Sent ${it.size} file(s)" }, { it.message ?: "Send failed" })
+            postNotification("Dropline", outcome)
         }
         return sending.await()
     }

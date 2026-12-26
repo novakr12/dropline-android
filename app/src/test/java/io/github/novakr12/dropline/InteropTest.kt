@@ -1,6 +1,8 @@
 package io.github.novakr12.dropline
 
 import io.github.novakr12.dropline.core.OutgoingFile
+import io.github.novakr12.dropline.core.StoppedException
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.async
 import kotlinx.coroutines.runBlocking
 import org.junit.After
@@ -9,6 +11,7 @@ import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
 import org.junit.Assume.assumeTrue
 import org.junit.Test
+import java.io.ByteArrayInputStream
 import java.io.File
 import java.net.ServerSocket
 import java.nio.file.Files
@@ -101,6 +104,54 @@ class InteropTest {
         root.deleteRecursively()
     }
 
+    private suspend fun pairFromDesktop() {
+        val pairing = desktop("pair", "127.0.0.1:${phone.engine.listeningPort}")
+        val request = phone.nextRequest()
+        val shown = pairing.printed("SAS (.+) - approve on the other device")
+        assertEquals("desktop" to request.sasCode, request.peerName to shown?.groupValues?.get(1))
+        phone.engine.respondRequest(request.id, true)
+        pairing.printed("Does phone show SAS ${request.sasCode}\\?")
+        pairing.answer("y")
+        pairing.finish()
+    }
+
+    @Test
+    fun aStoppedSendLeavesNoFileOnTheDesktop() = runBlocking {
+        assumeTrue("DROPLINE_BIN is not set", desktopProgram != null)
+        phone.engine.start()
+        startReceiving()
+        pairFromDesktop()
+        val computer = phone.engine.trustedPeersSnapshot().single().fingerprint
+        val received = File(root, "received")
+        val bytes = ByteArray(64 * 1024 * 1024)
+        val stop = Job()
+        var opened = 0
+        val stoppedHalfway = OutgoingFile("movie.mkv") {
+            val sending = ++opened == 2
+            object : ByteArrayInputStream(bytes) {
+                override fun read(b: ByteArray, off: Int, len: Int): Int {
+                    if (sending && pos >= bytes.size / 2 && !stop.isCompleted) {
+                        assertEquals(1, received.list()!!.size)
+                        stop.complete()
+                        Thread.sleep(1_000L)
+                    }
+                    return super.read(b, off, len)
+                }
+            }
+        }
+
+        val error = runCatching { phone.engine.sendFiles(computer, listOf(stoppedHalfway), stop = stop) }.exceptionOrNull()
+        assertTrue("$error", error is StoppedException)
+        val end = System.nanoTime() + TimeUnit.SECONDS.toNanos(30)
+        while (received.list()!!.isNotEmpty()) {
+            assertTrue(received.list()!!.toList().toString(), System.nanoTime() < end)
+            Thread.sleep(20)
+        }
+
+        val next = OutgoingFile("movie.mkv") { "x".byteInputStream() }
+        assertEquals(listOf(File(received, "movie.mkv").path), phone.engine.sendFiles(computer, listOf(next)))
+    }
+
     @Test
     fun phoneAndDesktopProgramWorkTogether() = runBlocking {
         assumeTrue("DROPLINE_BIN is not set", desktopProgram != null)
@@ -112,14 +163,7 @@ class InteropTest {
             "Žurka 東京 🎉.txt" to "čćžšđ".toByteArray(),
         )
 
-        val pairing = desktop("pair", "127.0.0.1:${phone.engine.listeningPort}")
-        val request = phone.nextRequest()
-        val shown = pairing.printed("SAS (.+) - approve on the other device")
-        assertEquals("desktop" to request.sasCode, request.peerName to shown?.groupValues?.get(1))
-        phone.engine.respondRequest(request.id, true)
-        pairing.printed("Does phone show SAS ${request.sasCode}\\?")
-        pairing.answer("y")
-        pairing.finish()
+        pairFromDesktop()
 
         val folder = File(root, "to send").apply { mkdirs() }
         val paths = files.map { (name, bytes) -> File(folder, name).apply { writeBytes(bytes) }.path }
