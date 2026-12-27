@@ -86,7 +86,7 @@ internal class DroplineInbound(private val host: DroplineEngine) {
         private suspend fun onPairRequest(msg: JSONObject) {
             // Refuse a flood before spending a nonce and an SAS on it; the user only ever sees
             // MAX_PENDING_APPROVALS prompts, and only one per device.
-            if (trusted == null && !host.canAcceptApproval(peerFp)) {
+            if (!host.canAcceptApproval(peerFp)) {
                 send(pairResponse(false, "busy with other pairing requests"))
                 return
             }
@@ -113,7 +113,7 @@ internal class DroplineInbound(private val host: DroplineEngine) {
             }
             val code = DeviceIdentity.sasCode(peerFp, host.identity.fingerprint, peerNonce, nonce)
 
-            val accepted = trusted != null || host.awaitApproval(
+            val accepted = host.awaitApproval(
                 PendingRequest(
                     id = host.nextId.getAndIncrement(),
                     peerName = name,

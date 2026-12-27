@@ -225,6 +225,38 @@ class TransferTest {
     }
 
     @Test
+    fun aBusyDeviceSaysSo() = runBlocking {
+        sender.start()
+        receiver.start()
+        val target = "127.0.0.1:${receiver.listeningPort}"
+        val first = launch(Dispatchers.IO) { runCatching { sender.pairTarget(target) } }
+        val request = receiver.pending.first { it.isNotEmpty() }.first()
+
+        val second = runCatching { sender.pairTarget(target) }
+        receiver.respondRequest(request.id, false)
+        first.join()
+        assertEquals("busy with other pairing requests", second.exceptionOrNull()?.message)
+    }
+
+    @Test
+    fun pairingAgainStillAsksTheOtherDevice() = runBlocking {
+        pair()
+        sender.unpair(receiver.identity.fingerprint)
+        val confirm = launch {
+            sender.respondRequest(sender.pending.first { it.isNotEmpty() }.first().id, true)
+        }
+        val decline = launch {
+            receiver.respondRequest(receiver.pending.first { it.isNotEmpty() }.first().id, false)
+        }
+
+        val again = runCatching { sender.pairTarget("127.0.0.1:${receiver.listeningPort}") }
+        confirm.cancel()
+        decline.cancel()
+        assertEquals("pairing declined", again.exceptionOrNull()?.message)
+        assertTrue(sender.trustedPeersSnapshot().isEmpty())
+    }
+
+    @Test
     fun unpairingADeviceCutsOffItsAccess() = runBlocking {
         pair()
         receiver.unpair(sender.identity.fingerprint)

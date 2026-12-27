@@ -91,7 +91,9 @@ internal class DroplineOutbound(private val host: DroplineEngine) {
                     DroplineProtocol.writeEnvelope(it.outputStream, req)
                     it.soTimeout = 10_000
                     val peerNonce = try {
-                        DroplineProtocol.readEnvelope(it.inputStream)
+                        val reply = DroplineProtocol.readEnvelope(it.inputStream)
+                        DroplineProtocol.optNonEmpty(reply, "reason")?.let { reason -> throw IllegalStateException(reason) }
+                        reply
                             .takeIf { m -> m.optString("type") == "pair_nonce" }
                             ?.let { m -> DroplineProtocol.optNonEmpty(m, "nonce") }
                     } catch (_: SocketTimeoutException) {
