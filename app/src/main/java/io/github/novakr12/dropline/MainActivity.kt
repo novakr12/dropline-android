@@ -100,7 +100,10 @@ class MainActivity : AppCompatActivity() {
     private lateinit var transferActions: View
     private lateinit var btnOpenReceived: TextView
     private lateinit var btnOpenReceivedFolder: TextView
+    private lateinit var btnCancelTransfer: View
     private lateinit var btnDismissTransfer: View
+    private var transferStartId: String? = null
+    private var transferStartMs: Long = 0L
     private lateinit var localFpText: TextView
     private lateinit var localIpsText: TextView
     private lateinit var localQrImage: ImageView
@@ -217,6 +220,7 @@ class MainActivity : AppCompatActivity() {
         transferActions = findViewById(R.id.transferActions)
         btnOpenReceived = findViewById(R.id.btnOpenReceived)
         btnOpenReceivedFolder = findViewById(R.id.btnOpenReceivedFolder)
+        btnCancelTransfer = findViewById(R.id.btnCancelTransfer)
         btnDismissTransfer = findViewById(R.id.btnDismissTransfer)
         localFpText = findViewById(R.id.localFpText)
         localIpsText = findViewById(R.id.localIpsText)
@@ -554,17 +558,37 @@ class MainActivity : AppCompatActivity() {
             several -> "Receiving ${prog.filesTotal} files from ${prog.peerName}"
             else -> "$dir ${prog.fileLabel}"
         }
-        transferBytes.text = if (several) {
+        if (!prog.finished && prog.bytesDone > 0L) {
+            if (transferStartId != prog.transferId) {
+                transferStartId = prog.transferId
+                transferStartMs = System.currentTimeMillis()
+            }
+        } else if (prog.finished || transferStartId != prog.transferId) {
+            transferStartId = null
+            transferStartMs = 0L
+        }
+        val baseBytes = if (several) {
             "${(prog.fraction * 100).toInt()}%"
         } else {
             "${formatBytes(prog.bytesDone)} / ${formatBytes(prog.bytesTotal)}"
         }
+        val speedEta = if (!prog.finished && transferStartId == prog.transferId && prog.bytesDone > 0L) {
+            formatSpeedEta(prog.bytesDone, prog.bytesTotal, System.currentTimeMillis() - transferStartMs)
+        } else {
+            null
+        }
+        transferBytes.text = if (speedEta != null) "$speedEta · $baseBytes" else baseBytes
         transferBar.progress = (prog.fraction * 1000).toInt()
         val file = prog.takeIf { several && !it.finished && it.fileBytesTotal > 0L }
         showFileProgress(transferFile, file?.fileLabel, file)
+        btnCancelTransfer.visibility = if (!prog.finished) View.VISIBLE else View.GONE
+        btnCancelTransfer.setOnClickListener {
+            engine.cancelTransfer(prog.transferId)
+        }
         btnDismissTransfer.visibility = if (prog.finished) View.VISIBLE else View.GONE
-        transferActions.visibility = if (prog.saved.isNotEmpty()) View.VISIBLE else View.GONE
+        transferActions.visibility = if (!prog.finished || prog.saved.isNotEmpty()) View.VISIBLE else View.GONE
         btnOpenReceived.visibility = if (prog.saved.size == 1) View.VISIBLE else View.GONE
+        btnOpenReceivedFolder.visibility = if (prog.saved.isNotEmpty()) View.VISIBLE else View.GONE
         btnOpenReceived.setOnClickListener {
             prog.saved.firstOrNull()?.let { location ->
                 openReceivedFile(location)?.let { showToast(it, true) }
@@ -573,6 +597,23 @@ class MainActivity : AppCompatActivity() {
         btnOpenReceivedFolder.setOnClickListener {
             openReceivedFolder()?.let { showToast(it, true) }
         }
+    }
+
+    private fun formatSpeedEta(bytesDone: Long, bytesTotal: Long, elapsedMs: Long): String? {
+        if (elapsedMs < 350L || bytesDone <= 0L) return null
+        val rate = bytesDone.toDouble() / (elapsedMs.toDouble() / 1000.0)
+        if (rate < 1.0) return null
+        val speed = "${formatBytes(rate.toLong())}/s"
+        if (bytesTotal > bytesDone) {
+            val etaSecs = kotlin.math.ceil((bytesTotal - bytesDone).toDouble() / rate).toLong().coerceAtLeast(1L)
+            val eta = when {
+                etaSecs >= 3600L -> "${etaSecs / 3600L}h ${(etaSecs % 3600L) / 60L}m"
+                etaSecs >= 60L -> "${etaSecs / 60L}m ${etaSecs % 60L}s"
+                else -> "${etaSecs}s"
+            }
+            return "$speed · $eta left"
+        }
+        return speed
     }
 
     internal fun showBackup(state: BackupState?) {

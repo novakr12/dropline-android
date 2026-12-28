@@ -178,10 +178,19 @@ internal class DroplineInbound(private val host: DroplineEngine) {
                 transferId, peerName, TransferDirection.RECEIVE,
                 "", 0, files.size, 0L, totalBytes, finished = false,
             )
-            val saved = if (streamedHashes) {
-                receiveStreamedHashes(transferId, files, progress, approval.customTreeUri)
-            } else {
-                receiveFiles(files, progress, approval.customTreeUri)
+            val cancelled = java.util.concurrent.atomic.AtomicBoolean(false)
+            host.registerTransferCancel(transferId) {
+                cancelled.set(true)
+                runCatching { sock.close() }
+            }
+            val saved = try {
+                if (streamedHashes) {
+                    receiveStreamedHashes(transferId, files, progress, approval.customTreeUri, cancelled)
+                } else {
+                    receiveFiles(files, progress, approval.customTreeUri, cancelled)
+                }
+            } finally {
+                host.unregisterTransferCancel(transferId)
             } ?: return
             host.publishTransfer(
                 progress.copy(
@@ -207,6 +216,7 @@ internal class DroplineInbound(private val host: DroplineEngine) {
             files: List<FileMeta>,
             progress: TransferProgress,
             customTreeUri: String?,
+            cancelled: java.util.concurrent.atomic.AtomicBoolean,
         ): List<String>? {
             val receiveId = host.nextId.getAndIncrement()
             val handles = mutableListOf<ReceivedFileHandle>()
@@ -255,7 +265,7 @@ internal class DroplineInbound(private val host: DroplineEngine) {
                     for (handle in handles) handle.commit()
                 }
             } catch (e: Exception) {
-                failure = e.message ?: "receive error"
+                failure = if (cancelled.get()) "Transfer cancelled" else (e.message ?: "receive error")
             }
             failure?.let { reason ->
                 for (handle in handles) runCatching { handle.abort() }
@@ -268,7 +278,9 @@ internal class DroplineInbound(private val host: DroplineEngine) {
                         error = reason,
                     )
                 )
-                send(DroplineProtocol.fileComplete(transferId, false, emptyList(), reason))
+                if (!cancelled.get()) {
+                    runCatching { send(DroplineProtocol.fileComplete(transferId, false, emptyList(), reason)) }
+                }
                 return null
             }
             return handles.map { it.location }
@@ -298,6 +310,7 @@ internal class DroplineInbound(private val host: DroplineEngine) {
             files: List<FileMeta>,
             progress: TransferProgress,
             customTreeUri: String?,
+            cancelled: java.util.concurrent.atomic.AtomicBoolean,
         ): List<String>? {
             val receiveId = host.nextId.getAndIncrement()
             val saved = mutableListOf<String>()
@@ -332,7 +345,7 @@ internal class DroplineInbound(private val host: DroplineEngine) {
                     bytesDone += meta.size
                 } catch (e: Exception) {
                     handle?.abort()
-                    val reason = e.message ?: "receive error"
+                    val reason = if (cancelled.get()) "Transfer cancelled" else (e.message ?: "receive error")
                     host.publishTransfer(
                         progress.copy(
                             currentFile = meta.relPath,
@@ -342,8 +355,10 @@ internal class DroplineInbound(private val host: DroplineEngine) {
                             error = reason,
                         )
                     )
-                    send(DroplineProtocol.fileComplete(progress.transferId, false, emptyList(), reason))
-                    discardIncoming()
+                    if (!cancelled.get()) {
+                        runCatching { send(DroplineProtocol.fileComplete(progress.transferId, false, emptyList(), reason)) }
+                        runCatching { discardIncoming() }
+                    }
                     return null
                 }
             }

@@ -167,11 +167,27 @@ internal class DroplineOutbound(private val host: DroplineEngine) {
         require(files.isNotEmpty()) { "No files selected" }
         val (peerName, _) = host.resolveEndpoints(peerFp)
         val transferId = "${java.lang.Long.toHexString(System.currentTimeMillis())}-${host.nextId.getAndIncrement()}"
-        val guard = SocketGuard(host.stallTimeoutMs, stop)
+        val cancelJob = Job()
+        val stopHandle = stop.invokeOnCompletion { cancelJob.cancel() }
+        val userCancelled = java.util.concurrent.atomic.AtomicBoolean(false)
+        host.registerTransferCancel(transferId) {
+            userCancelled.set(true)
+            cancelJob.cancel()
+        }
+        val guard = SocketGuard(host.stallTimeoutMs, cancelJob)
         try {
             guard.run { sendFilesInner(peerFp, files, transferId, peerName, backup, batch, guard, report) }
         } catch (e: StoppedException) {
-            host.updateTransfer { shown -> shown?.takeIf { it.transferId != transferId } }
+            if (userCancelled.get() && !backup) {
+                report(
+                    TransferProgress(
+                        transferId, peerName, TransferDirection.SEND, "", 0, files.size,
+                        0L, 0L, finished = true, error = "Transfer cancelled",
+                    )
+                )
+            } else {
+                host.updateTransfer { shown -> shown?.takeIf { it.transferId != transferId } }
+            }
             throw e
         } catch (e: Throwable) {
             if (!backup) {
@@ -183,6 +199,10 @@ internal class DroplineOutbound(private val host: DroplineEngine) {
                 )
             }
             throw e
+        } finally {
+            stopHandle.dispose()
+            host.unregisterTransferCancel(transferId)
+            cancelJob.cancel()
         }
     }
 

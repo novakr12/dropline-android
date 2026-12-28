@@ -12,8 +12,8 @@ android {
         applicationId = "io.github.novakr12.dropline"
         minSdk = 26
         targetSdk = 36
-        versionCode = 26
-        versionName = "0.1.25"
+        versionCode = 27
+        versionName = "0.1.26"
     }
 
     signingConfigs {

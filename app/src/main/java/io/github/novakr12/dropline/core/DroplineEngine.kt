@@ -94,6 +94,21 @@ class DroplineEngine(
     private val trustedByFp = linkedMapOf<String, TrustedPeer>()
     private val liveByFp = linkedMapOf<String, DiscoveredPeer>()
     private val pendingDeferreds = ConcurrentHashMap<Long, CompletableDeferred<ApprovalResult>>()
+    private val activeTransferCancels = ConcurrentHashMap<String, () -> Unit>()
+
+    internal fun registerTransferCancel(transferId: String, cancel: () -> Unit) {
+        activeTransferCancels[transferId] = cancel
+    }
+
+    internal fun unregisterTransferCancel(transferId: String) {
+        activeTransferCancels.remove(transferId)
+    }
+
+    fun cancelTransfer(transferId: String): Boolean {
+        val cancel = activeTransferCancels[transferId] ?: return false
+        cancel()
+        return true
+    }
 
     /** Fingerprints of the peers with a prompt on screen; guarded by [lock]. */
     private val awaitingFps = mutableSetOf<String>()
