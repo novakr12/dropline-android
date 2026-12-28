@@ -36,7 +36,6 @@ import io.github.novakr12.dropline.core.DiscoveredPeer
 import io.github.novakr12.dropline.core.OsKind
 import io.github.novakr12.dropline.core.PairingInfo
 import io.github.novakr12.dropline.core.PendingKind
-import io.github.novakr12.dropline.core.TransferDirection
 import io.github.novakr12.dropline.core.TransferProgress
 import io.github.novakr12.dropline.core.choosePeer
 import io.github.novakr12.dropline.core.dailyUpdateCheck
@@ -48,6 +47,7 @@ import io.github.novakr12.dropline.core.shortFingerprint
 import io.github.novakr12.dropline.core.validateOpenUrl
 import io.github.novakr12.dropline.ui.ActivityAdapter
 import io.github.novakr12.dropline.ui.PeerAdapter
+import io.github.novakr12.dropline.ui.TransferCardController
 import io.github.novakr12.dropline.ui.generateQrBitmap
 import io.github.novakr12.dropline.ui.openReceivedFile
 import io.github.novakr12.dropline.ui.openReceivedFolder
@@ -92,18 +92,7 @@ class MainActivity : AppCompatActivity() {
     private lateinit var emptyPeers: View
     private lateinit var emptyActivity: View
     private lateinit var sendTargetLabel: TextView
-    private lateinit var transferCard: View
-    private lateinit var transferTitle: TextView
-    private lateinit var transferBytes: TextView
-    private lateinit var transferBar: ProgressBar
-    private lateinit var transferFile: View
-    private lateinit var transferActions: View
-    private lateinit var btnOpenReceived: TextView
-    private lateinit var btnOpenReceivedFolder: TextView
-    private lateinit var btnCancelTransfer: View
-    private lateinit var btnDismissTransfer: View
-    private var transferStartId: String? = null
-    private var transferStartMs: Long = 0L
+    private lateinit var transferCardController: TransferCardController
     private lateinit var localFpText: TextView
     private lateinit var localIpsText: TextView
     private lateinit var localQrImage: ImageView
@@ -212,16 +201,13 @@ class MainActivity : AppCompatActivity() {
         emptyPeers = findViewById(R.id.emptyPeers)
         emptyActivity = findViewById(R.id.emptyActivity)
         sendTargetLabel = findViewById(R.id.sendTargetLabel)
-        transferCard = findViewById(R.id.transferCard)
-        transferTitle = findViewById(R.id.transferTitle)
-        transferBytes = findViewById(R.id.transferBytes)
-        transferBar = findViewById(R.id.transferBar)
-        transferFile = findViewById(R.id.transferFile)
-        transferActions = findViewById(R.id.transferActions)
-        btnOpenReceived = findViewById(R.id.btnOpenReceived)
-        btnOpenReceivedFolder = findViewById(R.id.btnOpenReceivedFolder)
-        btnCancelTransfer = findViewById(R.id.btnCancelTransfer)
-        btnDismissTransfer = findViewById(R.id.btnDismissTransfer)
+        transferCardController = TransferCardController(
+            root = root,
+            onCancel = { id -> engine.cancelTransfer(id) },
+            onDismiss = { engine.clearTransfer() },
+            onOpenFile = { location -> openReceivedFile(location)?.let { showToast(it, true) } },
+            onOpenFolder = { openReceivedFolder()?.let { showToast(it, true) } },
+        )
         localFpText = findViewById(R.id.localFpText)
         localIpsText = findViewById(R.id.localIpsText)
         localQrImage = findViewById(R.id.localQrImage)
@@ -281,9 +267,6 @@ class MainActivity : AppCompatActivity() {
                 selectedByUser = true
                 pickFilesLauncher.launch(arrayOf("*/*"))
             }
-        }
-        btnDismissTransfer.setOnClickListener {
-            engine.clearTransfer()
         }
         findViewById<View>(R.id.btnSendNote).setOnClickListener {
             val input = findViewById<EditText>(R.id.quickInput)
@@ -542,79 +525,7 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    internal fun showTransfer(prog: TransferProgress?) {
-        if (prog == null) {
-            transferCard.visibility = View.GONE
-            return
-        }
-        transferCard.visibility = View.VISIBLE
-        val dir = if (prog.direction == TransferDirection.SEND) "Sending" else "Receiving"
-        val several = prog.filesTotal > 1
-        transferTitle.text = when {
-            prog.error != null -> "Failed: ${prog.error}"
-            prog.finished -> "$dir complete · ${prog.peerName}"
-            prog.currentFile == "Preparing…" -> "Preparing…"
-            several && prog.direction == TransferDirection.SEND -> "Sending ${prog.filesTotal} files to ${prog.peerName}"
-            several -> "Receiving ${prog.filesTotal} files from ${prog.peerName}"
-            else -> "$dir ${prog.fileLabel}"
-        }
-        if (!prog.finished && prog.bytesDone > 0L) {
-            if (transferStartId != prog.transferId) {
-                transferStartId = prog.transferId
-                transferStartMs = System.currentTimeMillis()
-            }
-        } else if (prog.finished || transferStartId != prog.transferId) {
-            transferStartId = null
-            transferStartMs = 0L
-        }
-        val baseBytes = if (several) {
-            "${(prog.fraction * 100).toInt()}%"
-        } else {
-            "${formatBytes(prog.bytesDone)} / ${formatBytes(prog.bytesTotal)}"
-        }
-        val speedEta = if (!prog.finished && transferStartId == prog.transferId && prog.bytesDone > 0L) {
-            formatSpeedEta(prog.bytesDone, prog.bytesTotal, System.currentTimeMillis() - transferStartMs)
-        } else {
-            null
-        }
-        transferBytes.text = if (speedEta != null) "$speedEta · $baseBytes" else baseBytes
-        transferBar.progress = (prog.fraction * 1000).toInt()
-        val file = prog.takeIf { several && !it.finished && it.fileBytesTotal > 0L }
-        showFileProgress(transferFile, file?.fileLabel, file)
-        btnCancelTransfer.visibility = if (!prog.finished) View.VISIBLE else View.GONE
-        btnCancelTransfer.setOnClickListener {
-            engine.cancelTransfer(prog.transferId)
-        }
-        btnDismissTransfer.visibility = if (prog.finished) View.VISIBLE else View.GONE
-        transferActions.visibility = if (!prog.finished || prog.saved.isNotEmpty()) View.VISIBLE else View.GONE
-        btnOpenReceived.visibility = if (prog.saved.size == 1) View.VISIBLE else View.GONE
-        btnOpenReceivedFolder.visibility = if (prog.saved.isNotEmpty()) View.VISIBLE else View.GONE
-        btnOpenReceived.setOnClickListener {
-            prog.saved.firstOrNull()?.let { location ->
-                openReceivedFile(location)?.let { showToast(it, true) }
-            }
-        }
-        btnOpenReceivedFolder.setOnClickListener {
-            openReceivedFolder()?.let { showToast(it, true) }
-        }
-    }
-
-    private fun formatSpeedEta(bytesDone: Long, bytesTotal: Long, elapsedMs: Long): String? {
-        if (elapsedMs < 350L || bytesDone <= 0L) return null
-        val rate = bytesDone.toDouble() / (elapsedMs.toDouble() / 1000.0)
-        if (rate < 1.0) return null
-        val speed = "${formatBytes(rate.toLong())}/s"
-        if (bytesTotal > bytesDone) {
-            val etaSecs = kotlin.math.ceil((bytesTotal - bytesDone).toDouble() / rate).toLong().coerceAtLeast(1L)
-            val eta = when {
-                etaSecs >= 3600L -> "${etaSecs / 3600L}h ${(etaSecs % 3600L) / 60L}m"
-                etaSecs >= 60L -> "${etaSecs / 60L}m ${etaSecs % 60L}s"
-                else -> "${etaSecs}s"
-            }
-            return "$speed · $eta left"
-        }
-        return speed
-    }
+    internal fun showTransfer(prog: TransferProgress?) = transferCardController.showTransfer(prog)
 
     internal fun showBackup(state: BackupState?) {
         val running = state?.running == true
@@ -631,26 +542,7 @@ class MainActivity : AppCompatActivity() {
         }
         backupBar.visibility = if (batch != null) View.VISIBLE else View.GONE
         backupBar.progress = ((state?.fraction ?: 0.0) * 1000).toInt()
-        showFileProgress(backupFile, state?.message?.takeIf { batch != null }, state?.photo)
-    }
-
-    private fun showFileProgress(group: View, label: String?, progress: TransferProgress?) {
-        if (label == null) {
-            group.visibility = View.GONE
-            return
-        }
-        group.visibility = View.VISIBLE
-        val labelView = group.findViewById<TextView>(R.id.fileLabel)
-        val bytesView = group.findViewById<TextView>(R.id.fileBytes)
-        val bar = group.findViewById<ProgressBar>(R.id.fileBar)
-        labelView.text = label
-        val total = progress?.fileBytesTotal ?: 0L
-        bytesView.text = if (progress != null && total > 0L) {
-            "${formatBytes(progress.fileBytesDone)} / ${formatBytes(total)}"
-        } else {
-            ""
-        }
-        bar.progress = ((progress?.fileFraction ?: 0.0) * 1000).toInt()
+        transferCardController.showFileProgress(backupFile, state?.message?.takeIf { batch != null }, state?.photo)
     }
 
     private fun chooseBackupComputer(everything: Boolean) {
