@@ -18,8 +18,10 @@ import android.os.Environment
 import android.os.Handler
 import android.os.Looper
 import android.os.PowerManager
+import android.provider.DocumentsContract
 import android.provider.MediaStore
 import android.provider.OpenableColumns
+import android.webkit.MimeTypeMap
 import android.widget.Toast
 import androidx.appcompat.app.AlertDialog
 import androidx.appcompat.app.AppCompatActivity
@@ -56,6 +58,7 @@ import kotlinx.coroutines.withTimeoutOrNull
 import java.io.File
 import java.io.FileOutputStream
 import java.io.OutputStream
+import java.util.Locale
 import java.util.concurrent.atomic.AtomicInteger
 
 class DroplineApp : Application(), DroplineCallbacks {
@@ -246,8 +249,14 @@ class DroplineApp : Application(), DroplineCallbacks {
         "Dropline",
     )
 
-    override fun createReceivedFile(receiveId: Long, index: Int, relPath: String): ReceivedFileHandle {
+    override fun createReceivedFile(
+        receiveId: Long,
+        index: Int,
+        relPath: String,
+        customTreeUri: String?,
+    ): ReceivedFileHandle {
         val baseName = File(relPath).name.ifBlank { "file-$index" }
+        if (customTreeUri != null) return createReceivedFileInTree(customTreeUri, relPath, baseName)
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             val resolver = contentResolver
             val values = ContentValues().apply {
@@ -297,6 +306,72 @@ class DroplineApp : Application(), DroplineCallbacks {
                 }
             }
         }
+    }
+
+    /**
+     * Writes one received file into the folder the user picked with "Save to…", recreating the
+     * sender's relative folders inside that SAF tree. The provider picks the final document name,
+     * so [ReceivedFileHandle.location] reports the document that was created.
+     */
+    private fun createReceivedFileInTree(
+        customTreeUri: String,
+        relPath: String,
+        baseName: String,
+    ): ReceivedFileHandle {
+        val tree = Uri.parse(customTreeUri)
+        var dirDocId = DocumentsContract.getTreeDocumentId(tree)
+        val parts = relPath.split('/').filter { it.isNotEmpty() }
+        for (segment in parts.dropLast(1)) {
+            dirDocId = findOrCreateSubdir(tree, dirDocId, segment)
+        }
+        val ext = baseName.substringAfterLast('.', "").lowercase(Locale.ROOT)
+        val mime = if (ext.isNotEmpty()) {
+            MimeTypeMap.getSingleton().getMimeTypeFromExtension(ext) ?: "application/octet-stream"
+        } else {
+            "application/octet-stream"
+        }
+        val parentUri = DocumentsContract.buildDocumentUriUsingTree(tree, dirDocId)
+        val docUri = DocumentsContract.createDocument(contentResolver, parentUri, mime, baseName)
+            ?: throw IllegalStateException("Failed to create $baseName in chosen folder")
+        val out = contentResolver.openOutputStream(docUri)
+            ?: throw IllegalStateException("Failed to open output stream for $baseName")
+        return object : ReceivedFileHandle {
+            override val output: OutputStream = out
+            override val location: String = docUri.toString()
+            override fun commit() {}
+
+            override fun abort() {
+                runCatching { DocumentsContract.deleteDocument(contentResolver, docUri) }
+            }
+        }
+    }
+
+    /** The document ID of the child folder [name] under [dirDocId], creating it when missing. */
+    private fun findOrCreateSubdir(tree: Uri, dirDocId: String, name: String): String {
+        val children = DocumentsContract.buildChildDocumentsUriUsingTree(tree, dirDocId)
+        val projection = arrayOf(
+            DocumentsContract.Document.COLUMN_DOCUMENT_ID,
+            DocumentsContract.Document.COLUMN_DISPLAY_NAME,
+            DocumentsContract.Document.COLUMN_MIME_TYPE,
+        )
+        contentResolver.query(children, projection, null, null, null)?.use { cursor ->
+            val idCol = cursor.getColumnIndex(DocumentsContract.Document.COLUMN_DOCUMENT_ID)
+            val nameCol = cursor.getColumnIndex(DocumentsContract.Document.COLUMN_DISPLAY_NAME)
+            val mimeCol = cursor.getColumnIndex(DocumentsContract.Document.COLUMN_MIME_TYPE)
+            if (idCol < 0 || nameCol < 0 || mimeCol < 0) return@use
+            while (cursor.moveToNext()) {
+                val isFolder = cursor.getString(mimeCol) == DocumentsContract.Document.MIME_TYPE_DIR
+                if (isFolder && cursor.getString(nameCol) == name) return cursor.getString(idCol)
+            }
+        }
+        val parentUri = DocumentsContract.buildDocumentUriUsingTree(tree, dirDocId)
+        val created = DocumentsContract.createDocument(
+            contentResolver,
+            parentUri,
+            DocumentsContract.Document.MIME_TYPE_DIR,
+            name,
+        ) ?: throw IllegalStateException("Failed to create folder $name in chosen folder")
+        return DocumentsContract.getDocumentId(created)
     }
 
     override fun onClipboardText(peerName: String, text: String) {

@@ -70,6 +70,9 @@ class MainActivity : AppCompatActivity() {
     private var lastQrUri: String? = null
     private var lastQrBitmap: Bitmap? = null
 
+    /** The request whose "Save to…" folder picker is currently open, if any. */
+    private var pendingSaveRequestId: Long? = null
+
     private lateinit var peerAdapter: PeerAdapter
     private lateinit var activityAdapter: ActivityAdapter
 
@@ -80,6 +83,7 @@ class MainActivity : AppCompatActivity() {
     private lateinit var pendingDetail: TextView
     private lateinit var btnAccept: View
     private lateinit var btnDecline: View
+    private lateinit var btnSaveTo: View
     private lateinit var outgoingPairBanner: View
     private lateinit var outgoingPairTitle: TextView
     private lateinit var outgoingPairDetail: TextView

@@ -253,7 +253,12 @@ class ProtocolAndIdentityTest {
         val noteReceived = CompletableDeferred<String>()
         val clipReceived = CompletableDeferred<String>()
         val callbacksB = object : DroplineCallbacks {
-            override fun createReceivedFile(receiveId: Long, index: Int, relPath: String): ReceivedFileHandle {
+            override fun createReceivedFile(
+                receiveId: Long,
+                index: Int,
+                relPath: String,
+                customTreeUri: String?,
+            ): ReceivedFileHandle {
                 val part = File(dlB, ".$receiveId-$index.part")
                 val target = File(dlB, relPath)
                 return object : ReceivedFileHandle {
@@ -286,7 +291,12 @@ class ProtocolAndIdentityTest {
         }
 
         val noopCallbacks = object : DroplineCallbacks {
-            override fun createReceivedFile(receiveId: Long, index: Int, relPath: String): ReceivedFileHandle {
+            override fun createReceivedFile(
+                receiveId: Long,
+                index: Int,
+                relPath: String,
+                customTreeUri: String?,
+            ): ReceivedFileHandle {
                 throw UnsupportedOperationException()
             }
 

@@ -17,6 +17,7 @@ import io.github.novakr12.dropline.core.OsKind
 import io.github.novakr12.dropline.core.OutgoingFile
 import io.github.novakr12.dropline.core.PeerEndpoint
 import io.github.novakr12.dropline.core.PeerStorage
+import io.github.novakr12.dropline.core.PendingKind
 import io.github.novakr12.dropline.core.PhotoBackup
 import io.github.novakr12.dropline.core.ReceivedFileHandle
 import io.github.novakr12.dropline.core.StoppedException
@@ -78,7 +79,12 @@ class TransferTest {
         File(root, name).apply { mkdirs() },
         name,
         object : DroplineCallbacks {
-            override fun createReceivedFile(receiveId: Long, index: Int, relPath: String): ReceivedFileHandle {
+            override fun createReceivedFile(
+                receiveId: Long,
+                index: Int,
+                relPath: String,
+                customTreeUri: String?,
+            ): ReceivedFileHandle {
                 val part = File(downloads, ".$receiveId-$index.part")
                 return object : ReceivedFileHandle {
                     override val output = open(part)
@@ -552,6 +558,40 @@ class TransferTest {
         sender.sendFiles(computer, file("next.txt"))
         approval.join()
         assertEquals(listOf("next.txt"), downloads.list()!!.toList())
+    }
+
+    @Test
+    fun saveToCustomFolderPassesTreeUriAndReceivesFile() = runBlocking {
+        val computer = TestDevice("computer")
+        val phone = TestDevice("phone")
+        try {
+            phone.engine.start()
+            computer.engine.start()
+            val approvals = listOf(computer, phone).map { device ->
+                launch { device.engine.respondRequest(device.nextRequest().id, true) }
+            }
+            computer.engine.pairTarget("127.0.0.1:${phone.engine.listeningPort}")
+            approvals.forEach { it.join() }
+            phone.engine.updateConfig(phone.engine.config.value.copy(autoAcceptPaired = false))
+
+            val treeUri = "content://com.android.externalstorage.documents/tree/primary%3ADocuments%2FCustom"
+            val bytes = "saved where I picked".toByteArray()
+            val sending = async {
+                computer.engine.sendFiles(phone.fingerprint, listOf(OutgoingFile("notes.txt") { bytes.inputStream() }))
+            }
+            val offer = phone.engine.pending
+                .first { requests -> requests.any { it.kind is PendingKind.FileOffer } }
+                .first { it.kind is PendingKind.FileOffer }
+            phone.engine.respondRequestTo(offer.id, treeUri)
+
+            val saved = File(phone.downloads, "notes.txt")
+            assertEquals(listOf(saved.absolutePath), sending.await())
+            assertArrayEquals(bytes, saved.readBytes())
+            assertTrue("saw ${phone.receivedTreeUris}", phone.receivedTreeUris.contains(treeUri))
+        } finally {
+            computer.stop()
+            phone.stop()
+        }
     }
 
     @Test

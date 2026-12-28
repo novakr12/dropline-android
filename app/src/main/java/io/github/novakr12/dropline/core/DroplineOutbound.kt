@@ -131,7 +131,7 @@ internal class DroplineOutbound(private val host: DroplineEngine) {
                                 kind = PendingKind.ConfirmPair,
                             )
                         )
-                        if (!confirmed) throw IllegalStateException("Pairing cancelled: code not confirmed")
+                        if (!confirmed.accepted) throw IllegalStateException("Pairing cancelled: code not confirmed")
                     }
                     val trusted = TrustedPeer(
                         deviceId = peerFp.take(16),
@@ -244,7 +244,7 @@ internal class DroplineOutbound(private val host: DroplineEngine) {
         val (_, sock, link) = connectVerified(peerFp, guard)
         return sock.use {
             val out = guard.outputOf(it)
-            it.soTimeout = 65_000 // The other side has 60 s to approve.
+            it.soTimeout = 125_000 // The other side has 120 s to approve.
             val offer = DroplineProtocol.fileOffer(
                 transferId, metas, totalBytes, backup, batch, streamedHashes = true,
             )
@@ -288,7 +288,7 @@ internal class DroplineOutbound(private val host: DroplineEngine) {
         val (_, sock, link) = connectVerified(peerFp, guard)
         return sock.use {
             val out = guard.outputOf(it)
-            it.soTimeout = 65_000 // The other side has 60 s to approve.
+            it.soTimeout = 125_000 // The other side has 120 s to approve.
             offerTransfer(it, out, DroplineProtocol.fileOffer(transferId, metas, totalBytes, backup, batch))
 
             val complete = awaitFileComplete(it, backup) { stopped ->

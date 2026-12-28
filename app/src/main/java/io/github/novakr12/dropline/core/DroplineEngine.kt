@@ -49,8 +49,19 @@ interface ReceivedFileHandle {
     fun abort()
 }
 
+/**
+ * The user's answer to a pending prompt: [customTreeUri] is set when they picked a destination
+ * folder through "Save to…", otherwise the receiver's default folder is used.
+ */
+internal data class ApprovalResult(val accepted: Boolean, val customTreeUri: String? = null)
+
 interface DroplineCallbacks {
-    fun createReceivedFile(receiveId: Long, index: Int, relPath: String): ReceivedFileHandle
+    fun createReceivedFile(
+        receiveId: Long,
+        index: Int,
+        relPath: String,
+        customTreeUri: String? = null,
+    ): ReceivedFileHandle
     fun onClipboardText(peerName: String, text: String)
     fun onOpenUrl(peerName: String, url: String)
     fun onNote(peerName: String, text: String)
@@ -82,7 +93,7 @@ class DroplineEngine(
     internal val nextId = AtomicLong(1)
     private val trustedByFp = linkedMapOf<String, TrustedPeer>()
     private val liveByFp = linkedMapOf<String, DiscoveredPeer>()
-    private val pendingDeferreds = ConcurrentHashMap<Long, CompletableDeferred<Boolean>>()
+    private val pendingDeferreds = ConcurrentHashMap<Long, CompletableDeferred<ApprovalResult>>()
 
     /** Fingerprints of the peers with a prompt on screen; guarded by [lock]. */
     private val awaitingFps = mutableSetOf<String>()
@@ -173,7 +184,7 @@ class DroplineEngine(
         }
         serverSocket = null
         for ((_, d) in pendingDeferreds) {
-            d.complete(false)
+            d.complete(ApprovalResult(false))
         }
         pendingDeferreds.clear()
         _pending.value = emptyList()
@@ -218,7 +229,13 @@ class DroplineEngine(
     }
 
     fun respondRequest(id: Long, accept: Boolean) {
-        pendingDeferreds.remove(id)?.complete(accept)
+        pendingDeferreds.remove(id)?.complete(ApprovalResult(accept))
+        _pending.update { list -> list.filterNot { it.id == id } }
+    }
+
+    /** Accepts [id] and stores what arrives in the SAF tree [treeUri] the user picked. */
+    fun respondRequestTo(id: Long, treeUri: String) {
+        pendingDeferreds.remove(id)?.complete(ApprovalResult(true, treeUri))
         _pending.update { list -> list.filterNot { it.id == id } }
     }
 
@@ -444,23 +461,27 @@ class DroplineEngine(
         awaitingFps.size < MAX_PENDING_APPROVALS && key !in awaitingFps
 
     /**
-     * Shows [req] and waits for the user's answer. Returns `false` straight away when the prompt
+     * Shows [req] and waits for the user's answer. Returns a refusal straight away when the prompt
      * queue is full or that device already has a prompt open, so an unauthenticated peer cannot
      * flood the screen with pairing requests.
+     *
+     * File offers get longer than pairing prompts because the user may browse folders for a while
+     * after tapping "Save to…".
      */
-    internal suspend fun awaitApproval(req: PendingRequest): Boolean {
+    internal suspend fun awaitApproval(req: PendingRequest): ApprovalResult {
         val key = req.peerFp.lowercase(Locale.ROOT)
         val admitted = synchronized(lock) {
             val room = hasApprovalRoomLocked(key)
             if (room) awaitingFps.add(key)
             room
         }
-        if (!admitted) return false
-        val deferred = CompletableDeferred<Boolean>()
+        if (!admitted) return ApprovalResult(false)
+        val deferred = CompletableDeferred<ApprovalResult>()
+        val timeoutMs = if (req.kind is PendingKind.FileOffer) FILE_OFFER_APPROVAL_MS else APPROVAL_MS
         try {
             pendingDeferreds[req.id] = deferred
             _pending.update { it + req }
-            return withTimeoutOrNull(60_000L) { deferred.await() } ?: false
+            return withTimeoutOrNull(timeoutMs) { deferred.await() } ?: ApprovalResult(false)
         } finally {
             synchronized(lock) { awaitingFps.remove(key) }
             pendingDeferreds.remove(req.id)
@@ -560,5 +581,7 @@ class DroplineEngine(
         private const val MAX_INBOUND_CONNECTIONS = 16
         private const val MAX_PENDING_APPROVALS = 4
         private const val PEER_STALE_MS = 90_000L
+        private const val APPROVAL_MS = 60_000L
+        private const val FILE_OFFER_APPROVAL_MS = 120_000L
     }
 }

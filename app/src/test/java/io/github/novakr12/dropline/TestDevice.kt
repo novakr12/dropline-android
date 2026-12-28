@@ -29,6 +29,7 @@ class TestDevice(name: String) : DroplineCallbacks {
     val clips = CopyOnWriteArrayList<String>()
     val links = CopyOnWriteArrayList<String>()
     val notes = CopyOnWriteArrayList<String>()
+    val receivedTreeUris = CopyOnWriteArrayList<String?>()
     val engine = DroplineEngine(
         File(root, "state").apply { mkdirs() },
         name,
@@ -47,7 +48,13 @@ class TestDevice(name: String) : DroplineCallbacks {
         root.deleteRecursively()
     }
 
-    override fun createReceivedFile(receiveId: Long, index: Int, relPath: String): ReceivedFileHandle {
+    override fun createReceivedFile(
+        receiveId: Long,
+        index: Int,
+        relPath: String,
+        customTreeUri: String?,
+    ): ReceivedFileHandle {
+        receivedTreeUris += customTreeUri
         val file = File(downloads, relPath)
         return object : ReceivedFileHandle {
             override val output = file.outputStream()

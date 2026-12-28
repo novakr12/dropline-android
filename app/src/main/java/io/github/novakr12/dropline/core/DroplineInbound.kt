@@ -122,7 +122,7 @@ internal class DroplineInbound(private val host: DroplineEngine) {
                     sasCode = code,
                     kind = PendingKind.Pair,
                 )
-            )
+            ).accepted
             if (accepted) {
                 host.saveTrustedPeer(
                     TrustedPeer(
@@ -149,16 +149,21 @@ internal class DroplineInbound(private val host: DroplineEngine) {
             val totalBytes = msg.optLong("total_bytes")
             val streamedHashes = msg.optBoolean("streamed_hashes", false)
             val peerName = trusted?.name ?: remoteHost.ifBlank { "Device" }
-            val accepted = (trusted != null && host.config.value.autoAcceptPaired) || host.awaitApproval(
-                PendingRequest(
-                    id = host.nextId.getAndIncrement(),
-                    peerName = peerName,
-                    peerOs = trusted?.os ?: OsKind.UNKNOWN,
-                    peerFp = peerFp,
-                    sasCode = "",
-                    kind = PendingKind.FileOffer(transferId, files, totalBytes),
+            val approval = if (trusted != null && host.config.value.autoAcceptPaired) {
+                ApprovalResult(true)
+            } else {
+                host.awaitApproval(
+                    PendingRequest(
+                        id = host.nextId.getAndIncrement(),
+                        peerName = peerName,
+                        peerOs = trusted?.os ?: OsKind.UNKNOWN,
+                        peerFp = peerFp,
+                        sasCode = "",
+                        kind = PendingKind.FileOffer(transferId, files, totalBytes),
+                    )
                 )
-            )
+            }
+            val accepted = approval.accepted
             send(
                 DroplineProtocol.fileAccept(
                     transferId,
@@ -174,9 +179,9 @@ internal class DroplineInbound(private val host: DroplineEngine) {
                 "", 0, files.size, 0L, totalBytes, finished = false,
             )
             val saved = if (streamedHashes) {
-                receiveStreamedHashes(transferId, files, progress)
+                receiveStreamedHashes(transferId, files, progress, approval.customTreeUri)
             } else {
-                receiveFiles(files, progress)
+                receiveFiles(files, progress, approval.customTreeUri)
             } ?: return
             host.publishTransfer(
                 progress.copy(
@@ -201,6 +206,7 @@ internal class DroplineInbound(private val host: DroplineEngine) {
             transferId: String,
             files: List<FileMeta>,
             progress: TransferProgress,
+            customTreeUri: String?,
         ): List<String>? {
             val receiveId = host.nextId.getAndIncrement()
             val handles = mutableListOf<ReceivedFileHandle>()
@@ -213,7 +219,7 @@ internal class DroplineInbound(private val host: DroplineEngine) {
                 for ((idx, meta) in files.withIndex()) {
                     val safeRel = requireNotNull(sanitizeRelPath(meta.relPath)) { "unsafe path" }
                     currentFile = safeRel
-                    val handle = host.callbacks.createReceivedFile(receiveId, idx, safeRel)
+                    val handle = host.callbacks.createReceivedFile(receiveId, idx, safeRel, customTreeUri)
                     handles.add(handle)
                     var received = bytesDone
                     var lastEmit = 0L
@@ -288,7 +294,11 @@ internal class DroplineInbound(private val host: DroplineEngine) {
             return null
         }
 
-        private fun receiveFiles(files: List<FileMeta>, progress: TransferProgress): List<String>? {
+        private fun receiveFiles(
+            files: List<FileMeta>,
+            progress: TransferProgress,
+            customTreeUri: String?,
+        ): List<String>? {
             val receiveId = host.nextId.getAndIncrement()
             val saved = mutableListOf<String>()
             var bytesDone = 0L
@@ -298,7 +308,7 @@ internal class DroplineInbound(private val host: DroplineEngine) {
                 var lastEmit = 0L
                 try {
                     val safeRel = requireNotNull(sanitizeRelPath(meta.relPath)) { "unsafe path" }
-                    handle = host.callbacks.createReceivedFile(receiveId, idx, safeRel)
+                    handle = host.callbacks.createReceivedFile(receiveId, idx, safeRel, customTreeUri)
                     handle.output.use { out ->
                         DroplineProtocol.recvStream(sock.inputStream, meta, out) { chunk ->
                             received += chunk
