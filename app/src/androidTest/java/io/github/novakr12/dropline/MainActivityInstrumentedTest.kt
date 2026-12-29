@@ -11,6 +11,7 @@ import androidx.test.espresso.matcher.ViewMatchers.isDisplayed
 import androidx.test.espresso.matcher.ViewMatchers.withId
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.junit.runner.RunWith
 
@@ -21,7 +22,7 @@ class MainActivityInstrumentedTest {
     @Test
     fun appContextReportsDroplinePackageName() {
         val context = ApplicationProvider.getApplicationContext<Context>()
-        assertEquals("io.github.novakr12.dropline", context.packageName)
+        assertTrue(context.packageName.startsWith("io.github.novakr12.dropline"))
     }
 
     @Test

@@ -146,7 +146,7 @@ internal class DroplineOutbound(private val host: DroplineEngine) {
                         port = resp.optInt("port", DroplineConstants.DEFAULT_PORT),
                         pairedAtMs = System.currentTimeMillis(),
                     ).rememberAddress(it.inetAddress?.hostAddress)
-                    host.saveTrustedPeer(trusted)
+                    host.saveTrustedPeer(trusted, replaceStale = true)
                     host.emitActivity(peerName, ActivityKind.PAIRED, "Paired via ${link.label}", "SAS $code")
                     host.callbacks.onPaired(peerName)
                     trusted to code

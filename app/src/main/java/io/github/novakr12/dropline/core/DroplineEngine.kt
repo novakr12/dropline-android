@@ -504,9 +504,25 @@ class DroplineEngine(
         }
     }
 
-    internal fun saveTrustedPeer(peer: TrustedPeer) {
+    /**
+     * Stores [peer] as a trust anchor. With [replaceStale] set, any older entry that looks like the
+     * same device reinstalled (same name and OS, shared address, but a different fingerprint) is
+     * dropped first, so pairing the new install does not leave two entries for one device behind.
+     */
+    internal fun saveTrustedPeer(peer: TrustedPeer, replaceStale: Boolean = false) {
         synchronized(lock) {
             val key = peer.fingerprint.lowercase(Locale.ROOT)
+            if (replaceStale) {
+                val stale = trustedByFp.entries
+                    .filter { (fp, existing) ->
+                        !fp.equals(key, ignoreCase = true) && isReinstalledPeer(existing, peer)
+                    }
+                    .map { it.key }
+                for (old in stale) {
+                    trustedByFp.remove(old)
+                    liveByFp.remove(old)
+                }
+            }
             val prev = trustedByFp[key]
             trustedByFp[key] = if (prev != null) {
                 peer.copy(
@@ -522,6 +538,26 @@ class DroplineEngine(
         }
         publishMergedPeers()
     }
+
+    /**
+     * True when [existing] is most likely the same device as [peer] before a reinstall: same OS,
+     * same displayed name and at least one address in common, but a new TLS fingerprint.
+     */
+    private fun isReinstalledPeer(existing: TrustedPeer, peer: TrustedPeer): Boolean {
+        if (existing.os != peer.os) return false
+        if (existing.port != peer.port) return false
+        if (!existing.name.trim().equals(peer.name.trim(), ignoreCase = true)) return false
+        val addresses = peerAddresses(peer)
+        if (addresses.isEmpty()) return false
+        return peerAddresses(existing).any { it in addresses }
+    }
+
+    /** The non-blank addresses [peer] can be reached at, lowercased for comparison. */
+    private fun peerAddresses(peer: TrustedPeer): Set<String> =
+        listOf(peer.lanIp, peer.directIp, peer.tailscaleIp, peer.magicDns)
+            .mapNotNull { it?.trim() }
+            .filter { it.isNotEmpty() }
+            .mapTo(mutableSetOf()) { it.lowercase(Locale.ROOT) }
 
     internal fun resolveEndpoints(peerFp: String): Pair<String, List<PeerEndpoint>> {
         val key = peerFp.lowercase(Locale.ROOT)

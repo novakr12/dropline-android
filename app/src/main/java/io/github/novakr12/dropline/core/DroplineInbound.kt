@@ -135,7 +135,8 @@ internal class DroplineInbound(private val host: DroplineEngine) {
                         magicDns = dns,
                         port = port,
                         pairedAtMs = System.currentTimeMillis(),
-                    ).rememberAddress(remoteHost)
+                    ).rememberAddress(remoteHost),
+                    replaceStale = true,
                 )
                 host.emitActivity(name, ActivityKind.PAIRED, "Paired", "SAS $code")
                 host.callbacks.onPaired(name)
