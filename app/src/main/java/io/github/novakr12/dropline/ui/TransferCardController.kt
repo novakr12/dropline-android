@@ -106,20 +106,26 @@ class TransferCardController(
         bar.progress = ((progress?.fileFraction ?: 0.0) * 1000).toInt()
     }
 
-    private fun formatSpeedEta(bytesDone: Long, bytesTotal: Long, elapsedMs: Long): String? {
-        if (elapsedMs < 350L || bytesDone <= 0L) return null
-        val rate = bytesDone.toDouble() / (elapsedMs.toDouble() / 1000.0)
-        if (rate < 1.0) return null
-        val speed = "${formatBytes(rate.toLong())}/s"
-        if (bytesTotal > bytesDone) {
-            val etaSecs = kotlin.math.ceil((bytesTotal - bytesDone).toDouble() / rate).toLong().coerceAtLeast(1L)
-            val eta = when {
-                etaSecs >= 3600L -> "${etaSecs / 3600L}h ${(etaSecs % 3600L) / 60L}m"
-                etaSecs >= 60L -> "${etaSecs / 60L}m ${etaSecs % 60L}s"
-                else -> "${etaSecs}s"
+    companion object {
+        /**
+         * Renders the "speed · ETA" line for an in-flight transfer, or `null` while there is not
+         * enough data to estimate anything (first 350 ms, no bytes yet, or a sub-1 B/s rate).
+         */
+        internal fun formatSpeedEta(bytesDone: Long, bytesTotal: Long, elapsedMs: Long): String? {
+            if (elapsedMs < 350L || bytesDone <= 0L) return null
+            val rate = bytesDone.toDouble() / (elapsedMs.toDouble() / 1000.0)
+            if (rate < 1.0) return null
+            val speed = "${formatBytes(rate.toLong())}/s"
+            if (bytesTotal > bytesDone) {
+                val etaSecs = kotlin.math.ceil((bytesTotal - bytesDone).toDouble() / rate).toLong().coerceAtLeast(1L)
+                val eta = when {
+                    etaSecs >= 3600L -> "${etaSecs / 3600L}h ${(etaSecs % 3600L) / 60L}m"
+                    etaSecs >= 60L -> "${etaSecs / 60L}m ${etaSecs % 60L}s"
+                    else -> "${etaSecs}s"
+                }
+                return "$speed · $eta left"
             }
-            return "$speed · $eta left"
+            return speed
         }
-        return speed
     }
 }
