@@ -411,7 +411,7 @@ class DroplineEngine(
             it.flush()
         }
         val preview = previewLine(text, 64)
-        emitActivity(peerName, ActivityKind.CLIPBOARD_SENT, preview, "via ${link.label}")
+        emitActivity(peerName, ActivityKind.CLIPBOARD_SENT, preview, "via ${link.label}", fullText = text.take(131_072))
         link
     }
 
@@ -420,7 +420,7 @@ class DroplineEngine(
         val (peerName, link) = outbound.sendToPaired(peerFp, "URL push", stop) {
             DroplineProtocol.writeEnvelope(it, DroplineProtocol.openUrl(clean))
         }
-        emitActivity(peerName, ActivityKind.URL_SENT, clean, "via ${link.label}")
+        emitActivity(peerName, ActivityKind.URL_SENT, clean, "via ${link.label}", fullText = clean.take(131_072))
         link
     }
 
@@ -430,7 +430,7 @@ class DroplineEngine(
         val (peerName, link) = outbound.sendToPaired(peerFp, "Note push", stop) {
             DroplineProtocol.writeEnvelope(it, DroplineProtocol.notePush(clean))
         }
-        emitActivity(peerName, ActivityKind.NOTE_SENT, clean, "via ${link.label}")
+        emitActivity(peerName, ActivityKind.NOTE_SENT, clean, "via ${link.label}", fullText = clean.take(131_072))
         link
     }
 
@@ -573,6 +573,7 @@ class DroplineEngine(
         summary: String,
         detail: String,
         locations: List<String> = emptyList(),
+        fullText: String? = null,
     ) {
         val item = ActivityItem(
             id = nextId.getAndIncrement(),
@@ -582,6 +583,7 @@ class DroplineEngine(
             summary = summary,
             detail = detail,
             locations = locations,
+            fullText = fullText,
         )
         _activity.update { (listOf(item) + it).take(120) }
     }

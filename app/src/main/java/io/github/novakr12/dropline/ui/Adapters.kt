@@ -1,5 +1,6 @@
 package io.github.novakr12.dropline.ui
 
+import android.text.TextUtils
 import android.view.LayoutInflater
 import android.view.View
 import android.view.ViewGroup
@@ -99,6 +100,8 @@ class ActivityAdapter(
     private val onOpenFolder: () -> Unit,
 ) : ListAdapter<ActivityItem, ActivityAdapter.Holder>(ActivityDiff) {
 
+    private val expandedIds = mutableSetOf<Long>()
+
     fun submit(list: List<ActivityItem>) {
         submitList(list)
     }
@@ -113,16 +116,32 @@ class ActivityAdapter(
         holder.kind.text = item.kind.label
         holder.peer.text = item.peerName
         holder.detail.text = item.detail
-        holder.summary.text = item.summary
 
-        val copyable = item.kind in setOf(
-            ActivityKind.NOTE_RECEIVED,
-            ActivityKind.NOTE_SENT,
-            ActivityKind.URL_RECEIVED,
-            ActivityKind.URL_SENT,
-        )
-        holder.copy.visibility = if (copyable) View.VISIBLE else View.GONE
-        holder.copy.setOnClickListener { onCopy(item.summary) }
+        val expandable = item.fullText != null && item.fullText != item.summary
+        val expanded = expandable && item.id in expandedIds
+        holder.summary.text = if (expanded) item.fullText else item.summary
+        holder.summary.maxLines = if (expanded) Int.MAX_VALUE else 2
+        holder.summary.ellipsize = if (expanded) null else TextUtils.TruncateAt.END
+        if (expandable) {
+            holder.summary.setOnClickListener {
+                if (!expandedIds.add(item.id)) expandedIds.remove(item.id)
+                val at = holder.bindingAdapterPosition
+                if (at != RecyclerView.NO_POSITION) notifyItemChanged(at)
+            }
+        } else {
+            holder.summary.setOnClickListener(null)
+        }
+
+        val copyText = item.fullText ?: item.summary.takeIf {
+            item.kind in setOf(
+                ActivityKind.NOTE_RECEIVED,
+                ActivityKind.NOTE_SENT,
+                ActivityKind.URL_RECEIVED,
+                ActivityKind.URL_SENT,
+            )
+        }
+        holder.copy.visibility = if (copyText != null) View.VISIBLE else View.GONE
+        holder.copy.setOnClickListener { copyText?.let(onCopy) }
 
         val received = item.kind == ActivityKind.FILE_RECEIVED && item.locations.isNotEmpty()
         holder.openRow.visibility = if (received) View.VISIBLE else View.GONE

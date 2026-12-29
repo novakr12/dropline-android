@@ -395,7 +395,13 @@ internal class DroplineInbound(private val host: DroplineEngine) {
                 }
                 host.callbacks.onClipboardText(peer.name, text)
                 val preview = previewLine(text, 64)
-                host.emitActivity(peer.name, ActivityKind.CLIPBOARD_RECEIVED, preview, "synced")
+                host.emitActivity(
+                    peer.name,
+                    ActivityKind.CLIPBOARD_RECEIVED,
+                    preview,
+                    "synced",
+                    fullText = text.take(131_072),
+                )
                 ack(true)
             } else {
                 ack(false, "image clipboard not yet supported")
@@ -410,7 +416,7 @@ internal class DroplineInbound(private val host: DroplineEngine) {
                 return
             }
             host.callbacks.onOpenUrl(peer.name, clean)
-            host.emitActivity(peer.name, ActivityKind.URL_RECEIVED, clean, "link")
+            host.emitActivity(peer.name, ActivityKind.URL_RECEIVED, clean, "link", fullText = clean.take(131_072))
             ack(true)
         }
 
@@ -418,7 +424,7 @@ internal class DroplineInbound(private val host: DroplineEngine) {
             val peer = trustedOrRefuse() ?: return
             val clean = msg.optString("text").trim()
             host.callbacks.onNote(peer.name, clean)
-            host.emitActivity(peer.name, ActivityKind.NOTE_RECEIVED, clean, "note")
+            host.emitActivity(peer.name, ActivityKind.NOTE_RECEIVED, clean, "note", fullText = clean.take(131_072))
             ack(true)
         }
     }

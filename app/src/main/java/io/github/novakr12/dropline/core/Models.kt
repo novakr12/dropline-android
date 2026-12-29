@@ -184,6 +184,7 @@ data class ActivityItem(
     val summary: String,
     val detail: String,
     val locations: List<String> = emptyList(),
+    val fullText: String? = null,
 )
 
 sealed class PendingKind {
