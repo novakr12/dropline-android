@@ -20,14 +20,16 @@ Native Android companion app for [Dropline](https://github.com/novakr12/dropline
 - Photo backup: press **Back up now** to copy new photos and videos to a paired computer over Wi-Fi. Only the camera folder by default, press **Folders** to add screenshots, WhatsApp and others
 - Two progress bars when several files or photos are on the way: one for the whole job and one for the current file
 - Progress notifications while sending, receiving and backing up
-- Background receiver foreground service saving files to `Downloads/Dropline`
+- Background receiver foreground service saving files to `Downloads/Dropline`, or pick a custom folder per transfer with **Save to…** when auto-accept is off
+- Expandable full clipboard text with one-tap **Copy** in the Activity tab
 - Tells you when a new version is out: asks GitHub at most once a day when you open the app, and you can turn it off in settings
 - Monochrome dark UI matching Dropline desktop
 
 ## Build
 
 ```bash
-./gradlew testDebugUnitTest
+make check          # unit tests + lintDebug
+make android-test   # Espresso instrumented tests on a connected device
 ./gradlew assembleDebug
 ```
 
