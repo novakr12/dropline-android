@@ -114,6 +114,22 @@ class MainActivity : AppCompatActivity() {
         if (uris.isNotEmpty()) sendUris(uris)
     }
 
+    private val pickSaveFolderLauncher = registerForActivityResult(
+        ActivityResultContracts.OpenDocumentTree()
+    ) { uri ->
+        val reqId = pendingSaveRequestId
+        pendingSaveRequestId = null
+        if (reqId != null && uri != null) {
+            runCatching {
+                contentResolver.takePersistableUriPermission(
+                    uri,
+                    Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION,
+                )
+            }
+            engine.respondRequestTo(reqId, uri.toString())
+        }
+    }
+
     private val scanQrLauncher = registerForActivityResult(
         ActivityResultContracts.StartActivityForResult()
     ) { res ->
@@ -151,6 +167,9 @@ class MainActivity : AppCompatActivity() {
         backupFp = savedInstanceState?.getString(STATE_BACKUP_FP)
         backupEverything = savedInstanceState?.getBoolean(STATE_BACKUP_EVERYTHING) ?: false
         currentTab = savedInstanceState?.getInt(STATE_CURRENT_TAB, 0) ?: 0
+        pendingSaveRequestId = savedInstanceState
+            ?.takeIf { it.containsKey(STATE_PENDING_SAVE_REQUEST_ID) }
+            ?.getLong(STATE_PENDING_SAVE_REQUEST_ID)
 
         val root = findViewById<View>(R.id.rootContainer)
         val baseLeft = root.paddingLeft
@@ -193,6 +212,7 @@ class MainActivity : AppCompatActivity() {
         pendingDetail = findViewById(R.id.pendingDetail)
         btnAccept = findViewById(R.id.btnAccept)
         btnDecline = findViewById(R.id.btnDecline)
+        btnSaveTo = findViewById(R.id.btnSaveTo)
         outgoingPairBanner = findViewById(R.id.outgoingPairBanner)
         outgoingPairTitle = findViewById(R.id.outgoingPairTitle)
         outgoingPairDetail = findViewById(R.id.outgoingPairDetail)
@@ -414,6 +434,7 @@ class MainActivity : AppCompatActivity() {
         outState.putBoolean(STATE_SELECTED_BY_USER, selectedByUser)
         backupFp?.let { outState.putString(STATE_BACKUP_FP, it) }
         outState.putBoolean(STATE_BACKUP_EVERYTHING, backupEverything)
+        pendingSaveRequestId?.let { outState.putLong(STATE_PENDING_SAVE_REQUEST_ID, it) }
     }
 
     override fun onNewIntent(intent: Intent) {
@@ -478,6 +499,20 @@ class MainActivity : AppCompatActivity() {
                             }
                             btnAccept.setOnClickListener { engine.respondRequest(req.id, true) }
                             btnDecline.setOnClickListener { engine.respondRequest(req.id, false) }
+                            if (req.kind is PendingKind.FileOffer) {
+                                btnSaveTo.visibility = View.VISIBLE
+                                btnSaveTo.setOnClickListener {
+                                    pendingSaveRequestId = req.id
+                                    runCatching { pickSaveFolderLauncher.launch(null) }
+                                        .onFailure {
+                                            pendingSaveRequestId = null
+                                            showToast("No folder picker available", true)
+                                        }
+                                }
+                            } else {
+                                btnSaveTo.visibility = View.GONE
+                                btnSaveTo.setOnClickListener(null)
+                            }
                         }
                     }
                 }
@@ -869,5 +904,6 @@ class MainActivity : AppCompatActivity() {
         private const val STATE_SELECTED_BY_USER = "selected_by_user"
         private const val STATE_BACKUP_FP = "backup_fp"
         private const val STATE_BACKUP_EVERYTHING = "backup_everything"
+        private const val STATE_PENDING_SAVE_REQUEST_ID = "pending_save_request_id"
     }
 }

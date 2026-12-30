@@ -28,6 +28,8 @@ import io.github.novakr12.dropline.core.Batch
 import io.github.novakr12.dropline.core.DiscoveredPeer
 import io.github.novakr12.dropline.core.LinkKind
 import io.github.novakr12.dropline.core.OsKind
+import io.github.novakr12.dropline.core.OutgoingFile
+import io.github.novakr12.dropline.core.PendingKind
 import io.github.novakr12.dropline.core.PeerEndpoint
 import io.github.novakr12.dropline.core.PeerStorage
 import io.github.novakr12.dropline.core.TransferDirection
@@ -624,6 +626,54 @@ class ScreenTest {
         waitFor("sent file") { app.engine.activity.value.any { it.kind == ActivityKind.FILE_SENT } }
         assertEquals(listOf("notes.txt"), first.downloads.list()!!.toList())
         assertEquals(emptyList<String>(), second.downloads.list()!!.toList())
+    }
+
+    @Test
+    fun saveToOnlyAppearsForIncomingFiles() {
+        val computer = pairedComputer("PC")
+        app.engine.updateConfig(app.engine.config.value.copy(autoAcceptPaired = false))
+        val screen = openWithLatest(BuildConfig.VERSION_NAME)
+        val saveTo = screen.view<View>(R.id.btnSaveTo)
+        assertFalse(saveTo.isShown)
+
+        val sending = CoroutineScope(Dispatchers.IO).async {
+            runCatching {
+                computer.engine.sendFiles(
+                    app.engine.identity.fingerprint,
+                    listOf(OutgoingFile("notes.txt") { "x".byteInputStream() }),
+                )
+            }
+        }
+        waitFor("file offer") { app.engine.pending.value.any { it.kind is PendingKind.FileOffer } }
+        waitFor("save to") { saveTo.isShown }
+
+        // Backing out of the folder picker keeps the banner and the other choices.
+        saveTo.performClick()
+        val picker = shadowOf(screen).nextStartedActivityForResult.intent
+        shadowOf(screen).receiveResult(picker, Activity.RESULT_CANCELED, null)
+        shadowOf(Looper.getMainLooper()).idle()
+        assertTrue(saveTo.isShown)
+        assertTrue(screen.view<View>(R.id.pendingBanner).isShown)
+
+        screen.view<View>(R.id.btnDecline).performClick()
+        waitFor("offer declined") { app.engine.pending.value.isEmpty() }
+        runBlocking { sending.await() }
+
+        val laptop = TestDevice("Laptop").also { computers += it }
+        laptop.engine.start()
+        val pairing = CoroutineScope(Dispatchers.IO).async {
+            runCatching { laptop.engine.pairTarget("127.0.0.1:${app.engine.listeningPort}") }
+        }
+        waitFor("pair request") { app.engine.pending.value.any { it.kind is PendingKind.Pair } }
+        waitFor("pair request shown") {
+            screen.view<TextView>(R.id.pendingDetail).shown().startsWith("Pair request")
+        }
+        assertFalse(saveTo.isShown)
+
+        screen.view<View>(R.id.btnDecline).performClick()
+        waitFor("no requests") { app.engine.pending.value.isEmpty() }
+        runBlocking { pairing.await() }
+        screen.finish()
     }
 
     private fun openWithLatest(version: String): MainActivity {
