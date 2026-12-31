@@ -40,6 +40,8 @@ fun photoFolder(path: String): String {
     return if ("/$folder/".contains("/$CAMERA_FOLDER/", ignoreCase = true)) CAMERA_FOLDER else folder
 }
 
+// Distinguish local file read errors from network IOExceptions so one bad photo is skipped
+// instead of aborting the whole backup.
 private class UnreadableFileException(cause: Exception) : IOException(cause)
 
 private class PhotoStream(input: InputStream, private val context: CoroutineContext) : FilterInputStream(input) {
@@ -84,6 +86,7 @@ class PhotoBackup(
                 blocked()?.let { error(it) }
                 try {
                     sendWithRetries(peerFp, item, Batch(index + 1, remaining.size))
+                    // Record each photo as soon as it lands so an interrupted backup resumes cleanly.
                     doneFile.appendText("${item.key}\n")
                     done++
                 } catch (_: UnreadableFileException) {

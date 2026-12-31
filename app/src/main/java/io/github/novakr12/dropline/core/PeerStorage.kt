@@ -5,6 +5,7 @@ import org.json.JSONObject
 import java.io.File
 import java.nio.charset.StandardCharsets
 
+// Write to a sibling temp file, fsync, and rename so a crash mid-write never truncates config or peers.
 fun atomicWrite(file: File, bytes: ByteArray) {
     file.parentFile?.mkdirs()
     val tmp = File(file.parentFile, ".${file.name}.tmp")

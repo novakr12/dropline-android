@@ -16,6 +16,7 @@ object DroplineTls {
     /** The only protocols we ever negotiate, newest first. */
     private val MODERN_PROTOCOLS = listOf("TLSv1.3", "TLSv1.2")
 
+    // Accept self-signed certs during the handshake; callers verify the peer's SHA-256 fingerprint right after.
     private val acceptSelfSigned = object : X509TrustManager {
         override fun checkClientTrusted(chain: Array<X509Certificate>, authType: String) {
             if (chain.isEmpty()) throw IllegalArgumentException("Empty client certificate chain")
@@ -81,6 +82,7 @@ object DroplineTls {
         var lastError: Exception? = null
 
         for ((idx, ep) in sorted.withIndex()) {
+            // Use a short LAN timeout when a fallback (like Tailscale) is available so off-LAN connects fail fast.
             val timeoutMs = if (ep.kind == LinkKind.LAN && hasFallback && idx == 0) 400 else 3000
             val raw = Socket()
             onSocket(raw)

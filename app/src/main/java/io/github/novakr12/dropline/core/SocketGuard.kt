@@ -12,6 +12,8 @@ import java.net.SocketTimeoutException
 
 class StoppedException : Exception("Stopped")
 
+// Blocking Socket writes have no write timeout and ignore coroutine cancellation, so this
+// watches for stalled writes and aborts the socket with SO_LINGER(0) to unblock immediately.
 class SocketGuard(private val stallTimeoutMs: Long, private val stop: Job = Job()) {
     private var socket: Socket? = null
     private var closed = false
@@ -42,6 +44,7 @@ class SocketGuard(private val stallTimeoutMs: Long, private val stop: Job = Job(
         }
         val stopper = launch(start = CoroutineStart.UNDISPATCHED) {
             stop.join()
+            // If all bytes are already on the wire, give the peer a brief moment to send its final ack.
             if (allSent) delay(CONFIRM_GRACE_MS)
             stopped = true
             close()

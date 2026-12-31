@@ -88,6 +88,8 @@ class NsdDiscovery(
         start()
     }
 
+    // Use ServiceInfoCallback on Android 14+ and fall back to a serialized queue on older
+    // versions where concurrent NsdManager.resolveService calls fail.
     private fun resolve(mgr: NsdManager, service: NsdServiceInfo) {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
             try {
