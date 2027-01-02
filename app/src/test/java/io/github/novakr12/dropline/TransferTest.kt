@@ -21,9 +21,11 @@ import io.github.novakr12.dropline.core.PendingKind
 import io.github.novakr12.dropline.core.PhotoBackup
 import io.github.novakr12.dropline.core.ReceivedFileHandle
 import io.github.novakr12.dropline.core.StoppedException
+import io.github.novakr12.dropline.core.UnsendableFileException
 import io.github.novakr12.dropline.core.photoFolder
 import io.github.novakr12.dropline.core.removeAbandonedParts
 import io.github.novakr12.dropline.core.reserveFile
+import io.github.novakr12.dropline.core.sanitizeRelPath
 import io.github.novakr12.dropline.core.sha256Hex
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
@@ -44,6 +46,7 @@ import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertThrows
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.io.ByteArrayInputStream
@@ -58,12 +61,16 @@ import java.net.ServerSocket
 import java.net.Socket
 import java.nio.file.Files
 import java.security.Security
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicInteger
 import javax.net.ssl.SSLSocket
 import kotlin.concurrent.thread
 
 class TransferTest {
     private val root = Files.createTempDirectory("dropline-transfer").toFile()
     private val downloads = File(root, "downloads").apply { mkdirs() }
+    private val receiveFailures = mutableListOf<Pair<String, String>>()
     private val sender = engine("sender") { throw UnsupportedOperationException() }
     private var openOutput: (File) -> OutputStream = { FileOutputStream(it) }
     private val receiver = engine("receiver") { openOutput(it) }
@@ -103,6 +110,9 @@ class TransferTest {
             override fun onOpenUrl(peerName: String, url: String) = Unit
             override fun onNote(peerName: String, text: String) = Unit
             override fun onFileReceived(peerName: String, summary: String, locations: List<String>) = Unit
+            override fun onReceiveFailed(peerName: String, reason: String) {
+                synchronized(receiveFailures) { receiveFailures += peerName to reason }
+            }
             override fun onPaired(peerName: String) = Unit
         },
         bindHost = host,
@@ -334,7 +344,7 @@ class TransferTest {
             phone.pairTarget("127.0.0.2:${desktop.listeningPort}")
             approvals.forEach { it.join() }
 
-            val restarted = engine("vpn-phone") { FileOutputStream(it) }
+            val restarted = engine("vpn-phone", host = "127.0.0.2") { FileOutputStream(it) }
             restarted.sendNote(desktop.identity.fingerprint, "over the VPN")
             restarted.probeTrustedPeers()
             assertTrue(restarted.peers.value.single().online)
@@ -391,6 +401,149 @@ class TransferTest {
     }
 
     @Test
+    fun aBackupThatLosesWifiDoesNotRetry() = runBlocking {
+        pair()
+        receiver.stop()
+        var wifi = true
+        var opened = 0
+        val photo = BackupItem("a.jpg", "a.jpg") {
+            opened++
+            wifi = false
+            "x".byteInputStream()
+        }
+        val result = PhotoBackup(sender, File(root, "sender"), retryDelayMs = 1L)
+            .run(receiver.identity.fingerprint, { listOf(photo) }) { if (wifi) null else "no Wi-Fi" }
+
+        assertEquals("0 of 1 backed up. Stopped: no Wi-Fi", result)
+        assertEquals(1, opened)
+    }
+
+    @Test
+    fun aBackupStopsMidFileWhenWifiIsLost() = runBlocking {
+        pair()
+        var wifi = true
+        val size = 3L * DroplineConstants.CHUNK_SIZE
+        val video = BackupItem("movie.mp4", "movie.mp4", size) {
+            object : InputStream() {
+                override fun read(): Int = throw UnsupportedOperationException()
+                override fun read(b: ByteArray, off: Int, len: Int): Int {
+                    wifi = false
+                    Thread.sleep(600)
+                    return len
+                }
+            }
+        }
+        val result = PhotoBackup(sender, File(root, "sender"), retryDelayMs = 1L)
+            .run(receiver.identity.fingerprint, { listOf(video) }) { if (wifi) null else "no Wi-Fi" }
+
+        assertEquals("0 of 1 backed up. Stopped: no Wi-Fi", result)
+    }
+
+    @Test
+    fun photosThatCannotBeSentDoNotBlockTheRest() = runBlocking {
+        pair()
+        val items = listOf(
+            BackupItem("aux", "AUX.jpg", 1L) { "x".byteInputStream() },
+            BackupItem("outdated", "outdated.jpg", 10L) { "short".byteInputStream() },
+            BackupItem("good", "good.jpg", 4L) { "good".byteInputStream() },
+        )
+        val result = PhotoBackup(sender, File(root, "sender"), retryDelayMs = 1L)
+            .run(receiver.identity.fingerprint, { items }) { null }
+
+        assertEquals("2 of 3 backed up. 1 could not be read.", result)
+        assertEquals("short", File(downloads, "outdated.jpg").readText())
+        assertEquals("good", File(downloads, "good.jpg").readText())
+    }
+
+    @Test
+    fun cancellingAReceiveTellsTheSender() = runBlocking {
+        pair()
+        val bytes = ByteArray(1024 * 1024)
+        val endpoint = listOf(PeerEndpoint("127.0.0.1", receiver.listeningPort, LinkKind.DIRECT))
+        for (streamed in listOf(true, false)) {
+            val id = "cancel-$streamed"
+            val socket = DroplineTls.connectToEndpoints(endpoint, DroplineTls.createSslContext(sender.identity)).first
+            socket.use {
+                val meta = FileMeta("movie.mkv", 64L * bytes.size, "")
+                val offer = DroplineProtocol.fileOffer(id, listOf(meta), meta.size, streamedHashes = streamed)
+                DroplineProtocol.writeEnvelope(it.outputStream, offer)
+                assertTrue(DroplineProtocol.readEnvelope(it.inputStream).getBoolean("accepted"))
+                it.outputStream.write(bytes)
+                withTimeout(10_000L) { receiver.transfer.first { shown -> shown?.transferId == id && shown.bytesDone > 0L } }
+
+                assertTrue(receiver.cancelTransfer(id))
+                it.outputStream.write(bytes)
+                val complete = DroplineProtocol.readEnvelope(it.inputStream)
+
+                assertFalse(complete.getBoolean("ok"))
+                assertEquals("Transfer cancelled", DroplineProtocol.optNonEmpty(complete, "reason"))
+            }
+            assertEquals("Transfer cancelled", receiverError())
+            assertEquals(emptyList<String>(), downloads.list()!!.toList())
+        }
+    }
+
+    @Test
+    fun cancellingAReceiveFromASilentSenderStillEnds() = runBlocking {
+        pair()
+        val bytes = ByteArray(1024 * 1024)
+        offer("silent", "movie.mkv", bytes).use {
+            it.outputStream.write(bytes, 0, 300_000)
+            withTimeout(10_000L) { receiver.transfer.first { shown -> (shown?.bytesDone ?: 0L) > 0L } }
+
+            assertTrue(receiver.cancelTransfer("silent"))
+
+            assertEquals("Transfer cancelled", withTimeout(5_000L) { receiverError() })
+        }
+    }
+
+    @Test
+    fun aBackupCancelledOnTheComputerIsNotSentAgain() = runBlocking {
+        pair()
+        var offers = 0
+        val cancel = { socket: SSLSocket ->
+            offers++
+            DroplineProtocol.writeEnvelope(
+                socket.outputStream,
+                DroplineProtocol.fileComplete("", false, emptyList(), "Transfer cancelled"),
+            )
+        }
+        withFakeReceiver(cancel) {
+            val photo = BackupItem("a.jpg", "a.jpg") { "x".byteInputStream() }
+            val result = PhotoBackup(sender, File(root, "sender"), retryDelayMs = 1L)
+                .run(receiver.identity.fingerprint, { listOf(photo) }) { null }
+
+            assertEquals("0 of 1 backed up. Stopped: Transfer cancelled", result)
+        }
+        assertEquals(1, offers)
+    }
+
+    @Test
+    fun photosWithReservedNamesGetAnAllowedOne() {
+        assertEquals("_aux.jpg", sanitizeRelPath(safeName("aux.jpg")))
+        assertEquals("_Con", sanitizeRelPath(safeName("Con")))
+        assertEquals("console.jpg", safeName("console.jpg"))
+    }
+
+    @Test
+    fun aFullPhoneStorageIsReportedInsteadOfCrashing() = runBlocking {
+        pair()
+        for (name in listOf("config.json", "peers.json")) {
+            File(root, "sender/.$name.tmp/in-the-way").mkdirs()
+        }
+        val notices = mutableListOf<String>()
+        val collector = launch(Dispatchers.Unconfined) { sender.notices.collect { notices += it } }
+
+        sender.updateConfig(sender.config.value.copy(autoAcceptPaired = false), quiet = true)
+        sender.unpair(receiver.identity.fingerprint)
+        collector.cancelAndJoin()
+
+        assertEquals(2, notices.count { "storage may be full" in it })
+        assertEquals(emptyList<Any>(), sender.trustedPeersSnapshot())
+        assertFalse(sender.peers.value.any { it.paired })
+    }
+
+    @Test
     fun stoppedReceiverTakesNoConnections() {
         val context = DroplineTls.createSslContext(sender.identity)
         val taken = (1..300).count {
@@ -438,12 +591,156 @@ class TransferTest {
 
     @Test
     fun fileThatGrowsWhileSendingStaysWithinItsAnnouncedSize() {
-        val wire = ByteArrayOutputStream()
         val before = "line 1\n".toByteArray()
+        val grown = before + "line 2\n".toByteArray()
 
-        DroplineProtocol.sendStream(wire, ByteArrayInputStream(before + "line 2\n".toByteArray()), before.size.toLong()) {}
+        val wireStream = ByteArrayOutputStream()
+        val errStream = assertThrows(UnsendableFileException::class.java) {
+            DroplineProtocol.sendStream(wireStream, ByteArrayInputStream(grown), before.size.toLong()) {}
+        }
+        assertTrue(errStream.retryWithoutSize)
+        assertArrayEquals(before, wireStream.toByteArray())
 
-        assertArrayEquals(before, wire.toByteArray())
+        val wireHashed = ByteArrayOutputStream()
+        val errHashed = assertThrows(UnsendableFileException::class.java) {
+            DroplineProtocol.sendStreamHashing(wireHashed, ByteArrayInputStream(grown), before.size.toLong()) {}
+        }
+        assertTrue(errHashed.retryWithoutSize)
+        assertArrayEquals(before, wireHashed.toByteArray())
+    }
+
+    @Test
+    fun sendFilesRecoversWhenReportedSizeIsWrong() = runBlocking {
+        pair()
+        val payload = "complete content that must not be cut short".toByteArray()
+        val cases = listOf(
+            "zero.txt" to 0L,
+            "too-small.txt" to 5L,
+            "too-large.txt" to (payload.size + 50L),
+        )
+        for ((name, claimedSize) in cases) {
+            val file = OutgoingFile(name, size = claimedSize) { ByteArrayInputStream(payload) }
+            val saved = sender.sendFiles(receiver.identity.fingerprint, listOf(file))
+            assertArrayEquals("content mismatch for $name", payload, File(saved.single()).readBytes())
+        }
+    }
+
+    @Test
+    fun backupRecoversWhenMediaStoreSizeIsMissingOrStale() = runBlocking {
+        pair()
+        val items = listOf(
+            BackupItem("missing", "missing.jpg", size = null) { "real-bytes".byteInputStream() },
+            BackupItem("smaller", "smaller.jpg", size = 3L) { "bigger-than-reported".byteInputStream() },
+            BackupItem("larger", "larger.jpg", size = 50L) { "smaller-than-reported".byteInputStream() },
+        )
+        val result = PhotoBackup(sender, File(root, "sender"), retryDelayMs = 1L)
+            .run(receiver.identity.fingerprint, { items }) { null }
+
+        assertEquals("All 3 backed up. 3 new.", result)
+        assertEquals("real-bytes", File(downloads, "missing.jpg").readText())
+        assertEquals("bigger-than-reported", File(downloads, "smaller.jpg").readText())
+        assertEquals("smaller-than-reported", File(downloads, "larger.jpg").readText())
+    }
+
+    @Test
+    fun slowFirstFileOpensBeforeOfferIsSent() = runBlocking {
+        pair()
+        val payload = "cloud-file-data".toByteArray()
+        val openedBeforeOffer = AtomicInteger(0)
+        val offerReceived = AtomicInteger(0)
+        val port = receiver.listeningPort
+        receiver.stop()
+        val tls = DroplineTls.createSslContext(receiver.identity)
+        val server = whenPortIsFree { DroplineTls.createServerSocket(tls, "127.0.0.1", port) }
+        val worker = thread {
+            runCatching {
+                while (true) {
+                    val socket = server.accept() as SSLSocket
+                    socket.use { sock ->
+                        val offer = runCatching { DroplineProtocol.readEnvelope(sock.inputStream) }.getOrNull()
+                            ?: return@use
+                        offerReceived.incrementAndGet()
+                        assertEquals(1, openedBeforeOffer.get())
+                        val tid = offer.getString("transfer_id")
+                        DroplineProtocol.writeEnvelope(
+                            sock.outputStream,
+                            DroplineProtocol.fileAccept(tid, true, streamedHashes = true),
+                        )
+                        // Enforce a tight idle timeout that would fail if openInput() ran after accept.
+                        sock.soTimeout = 400
+                        val got = DroplineProtocol.readExact(sock.inputStream, payload.size)
+                        assertArrayEquals(payload, got)
+                        val digests = DroplineProtocol.readEnvelope(sock.inputStream)
+                        assertEquals(sha256Hex(payload), digests.getJSONArray("hashes").getString(0))
+                        DroplineProtocol.writeEnvelope(
+                            sock.outputStream,
+                            DroplineProtocol.fileComplete(tid, true, listOf("saved.bin")),
+                        )
+                    }
+                }
+            }
+        }
+        try {
+            val file = OutgoingFile("cloud.bin", size = payload.size.toLong()) {
+                Thread.sleep(700L)
+                openedBeforeOffer.incrementAndGet()
+                ByteArrayInputStream(payload)
+            }
+            val saved = sender.sendFiles(receiver.identity.fingerprint, listOf(file))
+            assertEquals(listOf("saved.bin"), saved)
+            assertEquals(1, openedBeforeOffer.get())
+            assertEquals(1, offerReceived.get())
+        } finally {
+            server.close()
+            worker.join()
+        }
+    }
+
+    @Test
+    fun multiFileStreamPrefetchesNextFileWithBoundedOpenStreams() = runBlocking {
+        pair()
+        val openNow = AtomicInteger(0)
+        val maxOpen = AtomicInteger(0)
+        val secondStartedOpening = CountDownLatch(1)
+        val firstStillStreaming = CountDownLatch(1)
+        val files = (0 until 5).map { idx ->
+            val data = ByteArray(128 * 1024) { ((it + idx) % 251).toByte() }
+            OutgoingFile("batch-$idx.bin", size = data.size.toLong()) {
+                val now = openNow.incrementAndGet()
+                maxOpen.accumulateAndGet(now, ::maxOf)
+                if (idx == 1) {
+                    secondStartedOpening.countDown()
+                    firstStillStreaming.await(5, TimeUnit.SECONDS)
+                }
+                object : ByteArrayInputStream(data) {
+                    override fun read(b: ByteArray, off: Int, len: Int): Int {
+                        if (idx == 0) {
+                            assertTrue(
+                                "second file should start opening while first streams",
+                                secondStartedOpening.await(5, TimeUnit.SECONDS),
+                            )
+                            firstStillStreaming.countDown()
+                        }
+                        return super.read(b, off, len)
+                    }
+
+                    override fun close() {
+                        openNow.decrementAndGet()
+                        super.close()
+                    }
+                }
+            }
+        }
+
+        val saved = sender.sendFiles(receiver.identity.fingerprint, files)
+
+        assertEquals(5, saved.size)
+        assertTrue("expected at most 2 open streams, saw ${maxOpen.get()}", maxOpen.get() <= 2)
+        assertEquals(0, openNow.get())
+        for (idx in 0 until 5) {
+            val expected = ByteArray(128 * 1024) { ((it + idx) % 251).toByte() }
+            assertArrayEquals(expected, File(saved[idx]).readBytes())
+        }
     }
 
     private suspend fun <T> withFakeReceiver(answer: (SSLSocket) -> Unit, use: suspend () -> T): T {
@@ -552,7 +849,7 @@ class TransferTest {
 
         assertStops({ receiver.pending.first { it.isNotEmpty() } }) { sender.sendFiles(computer, file("stopped.txt"), stop = it) }
         assertEquals(null, sender.transfer.value)
-        receiver.respondRequest(receiver.pending.value.single().id, true)
+        withTimeout(5_000L) { receiver.pending.first { it.isEmpty() } }
 
         val approval = launch { receiver.respondRequest(receiver.pending.first { it.isNotEmpty() }.first().id, true) }
         sender.sendFiles(computer, file("next.txt"))
@@ -808,5 +1105,182 @@ class TransferTest {
 
         File(root, "folders/config.json").writeText("""{"device_name":"Phone"}""")
         assertEquals(setOf(CAMERA_FOLDER), storage.loadConfig("Phone").photoFolders)
+    }
+
+    @Test
+    fun unpairingDuringBackupStopsSendingPhotos() = runBlocking {
+        pair()
+        val computer = receiver.identity.fingerprint
+        // Keep the live peer endpoint present even after unpair, matching NSD/hello state.
+        sender.recordDiscoveredPeer(
+            deviceId = receiver.identity.deviceId,
+            name = "receiver",
+            os = OsKind.LINUX,
+            fingerprint = computer,
+            endpoint = PeerEndpoint("127.0.0.1", receiver.listeningPort, LinkKind.LAN),
+        )
+        val openedKeys = mutableSetOf<String>()
+        val items = (1..3).map { n ->
+            BackupItem("p$n.jpg", "p$n.jpg") {
+                openedKeys += "p$n.jpg"
+                if (n == 1) sender.unpair(computer)
+                "photo-$n".byteInputStream()
+            }
+        }
+        val dir = File(root, "sender")
+        val result = PhotoBackup(sender, dir, retryDelayMs = 1L).run(computer, { items }) { null }
+
+        assertTrue("expected backup to stop after unpair, got: $result", "Stopped:" in result)
+        assertEquals(setOf("p1.jpg"), openedKeys)
+        assertFalse(File(dir, "photo-backup-${computer.lowercase()}.txt").exists())
+    }
+
+    @Test
+    fun concurrentTransfersStayStableAndReportFailedReceive() = runBlocking {
+        pair()
+        val bytes = ByteArray(1024 * 1024) { (it % 251).toByte() }
+        val first = offer("first", "one.bin", bytes)
+        val second = offer("second", "two.bin", bytes)
+        try {
+            first.outputStream.write(bytes, 0, 200_000)
+            first.outputStream.flush()
+            withTimeout(10_000L) { receiver.transfer.first { it?.transferId == "first" && it.bytesDone > 0L } }
+
+            // Start streaming the second transfer and verify the primary displayed slot does not jump.
+            second.outputStream.write(bytes, 0, 200_000)
+            second.outputStream.flush()
+            withTimeout(10_000L) { receiver.transfers.first { "second" in it } }
+            assertEquals("first", receiver.transfer.value?.transferId)
+
+            // Drop the second connection while the first keeps running; failure callback must still fire.
+            second.close()
+            withTimeout(10_000L) {
+                while (synchronized(receiveFailures) { receiveFailures.isEmpty() }) delay(20)
+            }
+            assertEquals("first", receiver.transfer.value?.transferId)
+
+            // Finish the first transfer cleanly.
+            first.outputStream.write(bytes, 200_000, bytes.size - 200_000)
+            first.outputStream.flush()
+            val done = DroplineProtocol.readEnvelope(first.inputStream)
+            assertTrue(done.getBoolean("ok"))
+        } finally {
+            runCatching { first.close() }
+            runCatching { second.close() }
+        }
+    }
+
+    @Test
+    fun cancelledOfferFreesDeviceImmediatelyAndBusyOfferReportsBusy() = runBlocking {
+        pair()
+        receiver.updateConfig(receiver.config.value.copy(autoAcceptPaired = false), quiet = true)
+        val endpoint = listOf(PeerEndpoint("127.0.0.1", receiver.listeningPort, LinkKind.DIRECT))
+        val meta = FileMeta("a.txt", 1L, sha256Hex("x".toByteArray()))
+
+        // Open one offer and keep it pending while a second offer arrives from the same device.
+        val firstSock = DroplineTls.connectToEndpoints(endpoint, DroplineTls.createSslContext(sender.identity)).first
+        DroplineProtocol.writeEnvelope(firstSock.outputStream, DroplineProtocol.fileOffer("o1", listOf(meta), 1L))
+        withTimeout(5_000L) { receiver.pending.first { it.size == 1 } }
+
+        val busyReply = withContext(Dispatchers.IO) {
+            ask(sender, DroplineProtocol.fileOffer("o2", listOf(meta), 1L))
+        }
+        assertEquals("busy with other requests", busyReply)
+
+        // Now sender cancels by closing the socket; prompt must vanish and the next offer must be accepted.
+        firstSock.close()
+        withTimeout(5_000L) { receiver.pending.first { it.isEmpty() } }
+
+        val acceptNext = launch {
+            val req = withTimeout(5_000L) { receiver.pending.first { it.isNotEmpty() }.first() }
+            delay(350) // Ensure socket remains healthy across multiple approval poll timeouts.
+            receiver.respondRequest(req.id, true)
+        }
+        val saved = sender.sendFiles(receiver.identity.fingerprint, listOf(OutgoingFile("next.txt") { "ok".byteInputStream() }))
+        acceptNext.join()
+        assertEquals("ok", File(saved.single()).readText())
+    }
+
+    @Test
+    fun droppedPairingRequestWithdrawsPromptWithoutSavingTrust() = runBlocking {
+        sender.start()
+        receiver.start()
+        val endpoint = listOf(PeerEndpoint("127.0.0.1", receiver.listeningPort, LinkKind.DIRECT))
+        val client = DroplineTls.connectToEndpoints(endpoint, DroplineTls.createSslContext(sender.identity)).first
+        val nonce = io.github.novakr12.dropline.core.DeviceIdentity.randomNonce()
+        val commitment = io.github.novakr12.dropline.core.DeviceIdentity.pairCommitment(
+            sender.identity.fingerprint,
+            receiver.identity.fingerprint,
+            nonce,
+        )
+        DroplineProtocol.writeEnvelope(
+            client.outputStream,
+            DroplineProtocol.pairRequest("sender", OsKind.ANDROID, sender.listeningPort, "127.0.0.1", null, null, commitment),
+        )
+        DroplineProtocol.readEnvelope(client.inputStream) // pair_nonce
+        DroplineProtocol.writeEnvelope(client.outputStream, DroplineProtocol.pairNonce(nonce))
+        withTimeout(5_000L) { receiver.pending.first { it.isNotEmpty() } }
+
+        // Sender gives up and drops the connection.
+        client.close()
+        withTimeout(5_000L) { receiver.pending.first { it.isEmpty() } }
+        assertTrue(receiver.trustedPeersSnapshot().isEmpty())
+    }
+
+    @Test
+    fun offlinePeerDropsStaleLiveEndpoints() = runBlocking {
+        pair()
+        val fp = receiver.identity.fingerprint
+        sender.recordDiscoveredPeer("dev", "receiver", OsKind.LINUX, fp, PeerEndpoint("192.0.2.10", 42420, LinkKind.LAN))
+        sender.recordDiscoveredPeer("dev", "receiver", OsKind.LINUX, fp, PeerEndpoint("192.0.2.11", 42420, LinkKind.LAN))
+        assertTrue(sender.peers.value.single().endpoints.any { it.host == "192.0.2.10" })
+
+        sender.markPeerOffline(fp)
+        val hosts = sender.peers.value.single().endpoints.map { it.host }
+        assertFalse("stale live endpoint should be cleared on offline", "192.0.2.10" in hosts)
+        assertFalse("stale live endpoint should be cleared on offline", "192.0.2.11" in hosts)
+    }
+
+    @Test
+    fun pairedPeerPortNameAndAddressesSurviveRestart(): Unit = runBlocking {
+        pair()
+        val oldPort = receiver.listeningPort
+        receiver.stop()
+        val movedReceiver = engine("receiver", port = 0) { openOutput(it) }
+        movedReceiver.updateConfig(movedReceiver.config.value.copy(deviceName = "Moved PC"), quiet = true)
+        movedReceiver.start()
+        try {
+            val newPort = movedReceiver.listeningPort
+            assertTrue(newPort != oldPort)
+            // Send a hello from the moved receiver advertising its new name, port, and addresses.
+            val endpoint = listOf(PeerEndpoint("127.0.0.1", sender.listeningPort, LinkKind.DIRECT))
+            DroplineTls.connectToEndpoints(endpoint, DroplineTls.createSslContext(movedReceiver.identity)).first.use { sock ->
+                DroplineProtocol.writeEnvelope(
+                    sock.outputStream,
+                    DroplineProtocol.hello(
+                        deviceId = movedReceiver.identity.deviceId,
+                        name = "Moved PC",
+                        os = OsKind.LINUX,
+                        port = newPort,
+                        lanIp = "127.0.0.1",
+                        tailscaleIp = "100.64.9.9",
+                        magicDns = "moved-pc.ts.net",
+                    ),
+                )
+                DroplineProtocol.readEnvelope(sock.inputStream)
+            }
+
+            // Restart sender from disk and verify persisted metadata and reachability.
+            val restartedSender = engine("sender") { throw UnsupportedOperationException() }
+            val saved = restartedSender.trustedPeersSnapshot().single()
+            assertEquals("Moved PC", saved.name)
+            assertEquals(newPort, saved.port)
+            assertEquals("127.0.0.1", saved.lanIp)
+            assertEquals("100.64.9.9", saved.tailscaleIp)
+            assertEquals("moved-pc.ts.net", saved.magicDns)
+            restartedSender.sendNote(movedReceiver.identity.fingerprint, "reached after restart")
+        } finally {
+            movedReceiver.stop()
+        }
     }
 }

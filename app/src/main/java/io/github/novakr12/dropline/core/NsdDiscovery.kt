@@ -10,6 +10,28 @@ import java.util.ArrayDeque
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.Executors
 
+private const val MAX_NSD_NAME_BYTES = 250
+
+/** Android refuses attributes of 255 bytes or more, key included. */
+internal fun nsdName(name: String): String {
+    if (name.toByteArray(StandardCharsets.UTF_8).size <= MAX_NSD_NAME_BYTES) return name
+    var usedBytes = 0
+    var endIndex = 0
+    while (endIndex < name.length) {
+        val cp = Character.codePointAt(name, endIndex)
+        val cpBytes = when {
+            cp <= 0x7F -> 1
+            cp <= 0x7FF -> 2
+            cp <= 0xFFFF -> 3
+            else -> 4
+        }
+        if (usedBytes + cpBytes > MAX_NSD_NAME_BYTES) break
+        usedBytes += cpBytes
+        endIndex += Character.charCount(cp)
+    }
+    return name.substring(0, endIndex)
+}
+
 class NsdDiscovery(
     context: Context,
     private val engine: DroplineEngine,
@@ -39,7 +61,7 @@ class NsdDiscovery(
             serviceType = DroplineConstants.MDNS_SERVICE_TYPE
             port = engine.listeningPort
             setAttribute("id", engine.identity.deviceId)
-            setAttribute("name", cfg.deviceName)
+            setAttribute("name", nsdName(cfg.deviceName))
             setAttribute("os", OsKind.ANDROID.wire)
             setAttribute("fp", engine.identity.fingerprint)
             setAttribute("v", DroplineConstants.PROTOCOL_VERSION.toString())

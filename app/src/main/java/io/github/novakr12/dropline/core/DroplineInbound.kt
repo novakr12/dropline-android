@@ -1,9 +1,20 @@
 package io.github.novakr12.dropline.core
 
+import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
 import org.json.JSONObject
+import java.io.IOException
 import java.net.InetSocketAddress
+import java.net.SocketTimeoutException
 import java.nio.charset.StandardCharsets
 import javax.net.ssl.SSLSocket
+
+/** Nothing (more) of the offer is kept; the message is the reason the sender is told. */
+private class ReceiveFailedException(reason: String) : Exception(reason)
 
 /**
  * Serves the connections [DroplineEngine] accepts: hellos, pairing handshakes, file offers and
@@ -73,14 +84,37 @@ internal class DroplineInbound(private val host: DroplineEngine) {
             send(reply)
             val tsIp = DroplineProtocol.optNonEmpty(msg, "tailscale_ip")
             val kind = if (tsIp == remoteHost) LinkKind.TAILSCALE else LinkKind.LAN
+            val peerPort = msg.optInt("port", DroplineConstants.DEFAULT_PORT)
+                .takeIf { it in 1..65535 } ?: DroplineConstants.DEFAULT_PORT
             host.recordDiscoveredPeer(
                 deviceId = msg.optString("device_id", peerFp.take(16)),
                 name = msg.optString("name", remoteHost),
                 os = OsKind.parse(msg.optString("os")),
                 fingerprint = peerFp,
-                endpoint = PeerEndpoint(remoteHost, msg.optInt("port", DroplineConstants.DEFAULT_PORT), kind),
+                endpoint = PeerEndpoint(remoteHost, peerPort, kind),
             )
-            host.rememberPeerAddress(peerFp, remoteHost.takeIf { it != tsIp })
+            host.updateTrustedPeerFromHello(peerFp, msg, remoteHost)
+        }
+
+        private suspend fun watchSocketForClose(onClosed: () -> Unit) {
+            val prevTimeout = sock.soTimeout
+            try {
+                sock.soTimeout = APPROVAL_POLL_MS
+                while (currentCoroutineContext().isActive) {
+                    try {
+                        // The peer must not send bytes while waiting for our answer; EOF or unexpected data ends the prompt.
+                        sock.inputStream.read()
+                        onClosed()
+                        return
+                    } catch (_: SocketTimeoutException) {
+                    } catch (_: IOException) {
+                        onClosed()
+                        return
+                    }
+                }
+            } finally {
+                runCatching { sock.soTimeout = prevTimeout }
+            }
         }
 
         private suspend fun onPairRequest(msg: JSONObject) {
@@ -93,6 +127,7 @@ internal class DroplineInbound(private val host: DroplineEngine) {
             val name = msg.optString("name", remoteHost.ifBlank { "Device" })
             val os = OsKind.parse(msg.optString("os"))
             val port = msg.optInt("port", DroplineConstants.DEFAULT_PORT)
+                .takeIf { it in 1..65535 } ?: DroplineConstants.DEFAULT_PORT
             val lanIp = DroplineProtocol.optNonEmpty(msg, "lan_ip") ?: remoteHost.takeIf { it.isNotBlank() }
             val tsIp = DroplineProtocol.optNonEmpty(msg, "tailscale_ip")
             val dns = DroplineProtocol.optNonEmpty(msg, "magic_dns")
@@ -113,7 +148,7 @@ internal class DroplineInbound(private val host: DroplineEngine) {
             }
             val code = DeviceIdentity.sasCode(peerFp, host.identity.fingerprint, peerNonce, nonce)
 
-            val accepted = host.awaitApproval(
+            val approval = host.awaitApproval(
                 PendingRequest(
                     id = host.nextId.getAndIncrement(),
                     peerName = name,
@@ -121,27 +156,44 @@ internal class DroplineInbound(private val host: DroplineEngine) {
                     peerFp = peerFp,
                     sasCode = code,
                     kind = PendingKind.Pair,
-                )
-            ).accepted
-            if (accepted) {
-                host.saveTrustedPeer(
-                    TrustedPeer(
-                        deviceId = peerFp.take(16),
-                        name = name,
-                        os = os,
-                        fingerprint = peerFp,
-                        lanIp = lanIp,
-                        tailscaleIp = tsIp,
-                        magicDns = dns,
-                        port = port,
-                        pairedAtMs = System.currentTimeMillis(),
-                    ).rememberAddress(remoteHost),
-                    replaceStale = true,
-                )
-                host.emitActivity(name, ActivityKind.PAIRED, "Paired", "SAS $code")
-                host.callbacks.onPaired(name)
+                ),
+                watchPeer = ::watchSocketForClose,
+            )
+            when (approval.outcome) {
+                ApprovalOutcome.PEER_DISCONNECTED -> return
+                ApprovalOutcome.BUSY -> {
+                    send(pairResponse(false, "busy with other pairing requests"))
+                    return
+                }
+                ApprovalOutcome.DECLINED, ApprovalOutcome.TIMED_OUT -> {
+                    send(pairResponse(false, "pairing declined"))
+                    return
+                }
+                ApprovalOutcome.ACCEPTED -> {
+                    host.saveTrustedPeer(
+                        TrustedPeer(
+                            deviceId = peerFp.take(16),
+                            name = name,
+                            os = os,
+                            fingerprint = peerFp,
+                            lanIp = lanIp,
+                            tailscaleIp = tsIp,
+                            magicDns = dns,
+                            port = port,
+                            pairedAtMs = System.currentTimeMillis(),
+                        ).rememberAddress(remoteHost),
+                        replaceStale = true,
+                    )
+                    try {
+                        send(pairResponse(true, null))
+                    } catch (e: IOException) {
+                        if (trusted == null) host.rollbackFailedPairing(peerFp)
+                        throw e
+                    }
+                    host.emitActivity(name, ActivityKind.PAIRED, "Paired", "SAS $code")
+                    host.callbacks.onPaired(name)
+                }
             }
-            send(pairResponse(accepted, if (accepted) null else "pairing declined"))
         }
 
         private suspend fun onFileOffer(msg: JSONObject) {
@@ -151,7 +203,7 @@ internal class DroplineInbound(private val host: DroplineEngine) {
             val streamedHashes = msg.optBoolean("streamed_hashes", false)
             val peerName = trusted?.name ?: remoteHost.ifBlank { "Device" }
             val approval = if (trusted != null && host.config.value.autoAcceptPaired) {
-                ApprovalResult(true)
+                ApprovalResult(ApprovalOutcome.ACCEPTED)
             } else {
                 host.awaitApproval(
                     PendingRequest(
@@ -161,38 +213,59 @@ internal class DroplineInbound(private val host: DroplineEngine) {
                         peerFp = peerFp,
                         sasCode = "",
                         kind = PendingKind.FileOffer(transferId, files, totalBytes),
-                    )
+                    ),
+                    watchPeer = ::watchSocketForClose,
                 )
             }
-            val accepted = approval.accepted
-            send(
-                DroplineProtocol.fileAccept(
-                    transferId,
-                    accepted,
-                    if (accepted) null else "declined",
-                    streamedHashes = streamedHashes && accepted,
-                )
-            )
-            if (!accepted) return
+            when (approval.outcome) {
+                ApprovalOutcome.PEER_DISCONNECTED -> return
+                ApprovalOutcome.BUSY -> {
+                    send(DroplineProtocol.fileAccept(transferId, false, "busy with other requests", streamedHashes = false))
+                    return
+                }
+                ApprovalOutcome.DECLINED, ApprovalOutcome.TIMED_OUT -> {
+                    send(DroplineProtocol.fileAccept(transferId, false, "declined", streamedHashes = false))
+                    return
+                }
+                ApprovalOutcome.ACCEPTED -> {
+                    send(DroplineProtocol.fileAccept(transferId, true, null, streamedHashes = streamedHashes))
+                }
+            }
 
             val progress = TransferProgress(
                 transferId, peerName, TransferDirection.RECEIVE,
                 "", 0, files.size, 0L, totalBytes, finished = false,
             )
             val cancelled = java.util.concurrent.atomic.AtomicBoolean(false)
-            host.registerTransferCancel(transferId) {
-                cancelled.set(true)
-                runCatching { sock.close() }
-            }
             val saved = try {
-                if (streamedHashes) {
-                    receiveStreamedHashes(transferId, files, progress, approval.customTreeUri, cancelled)
-                } else {
-                    receiveFiles(files, progress, approval.customTreeUri, cancelled)
+                coroutineScope {
+                    // The receive loop only notices a cancel when bytes arrive; a silent sender is cut off.
+                    val cutOff = launch(start = CoroutineStart.LAZY) {
+                        delay(CANCEL_GRACE_MS)
+                        runCatching { sock.close() }
+                    }
+                    host.registerTransferCancel(transferId) {
+                        cancelled.set(true)
+                        cutOff.start()
+                    }
+                    try {
+                        if (streamedHashes) {
+                            receiveStreamedHashes(transferId, files, progress, approval.customTreeUri, cancelled)
+                        } else {
+                            receiveFiles(files, progress, approval.customTreeUri, cancelled)
+                        }
+                    } finally {
+                        host.unregisterTransferCancel(transferId)
+                        cutOff.cancel()
+                    }
                 }
-            } finally {
-                host.unregisterTransferCancel(transferId)
-            } ?: return
+            } catch (e: ReceiveFailedException) {
+                val reason = e.message ?: "receive error"
+                host.callbacks.onReceiveFailed(peerName, reason)
+                runCatching { send(DroplineProtocol.fileComplete(transferId, false, emptyList(), reason)) }
+                runCatching { discardIncoming() }
+                return
+            }
             host.publishTransfer(
                 progress.copy(
                     filesDone = files.size,
@@ -218,7 +291,7 @@ internal class DroplineInbound(private val host: DroplineEngine) {
             progress: TransferProgress,
             customTreeUri: String?,
             cancelled: java.util.concurrent.atomic.AtomicBoolean,
-        ): List<String>? {
+        ): List<String> {
             val receiveId = host.nextId.getAndIncrement()
             val handles = mutableListOf<ReceivedFileHandle>()
             val digests = mutableListOf<String>()
@@ -236,6 +309,7 @@ internal class DroplineInbound(private val host: DroplineEngine) {
                     var lastEmit = 0L
                     val digest = handle.output.use { out ->
                         DroplineProtocol.recvStreamComputingHash(sock.inputStream, meta.size, safeRel, out) { chunk ->
+                            check(!cancelled.get())
                             received += chunk
                             val now = System.currentTimeMillis()
                             if (now - lastEmit >= 80 || received == progress.bytesTotal) {
@@ -262,6 +336,7 @@ internal class DroplineInbound(private val host: DroplineEngine) {
                     files,
                     digests,
                 )
+                check(!cancelled.get())
                 if (failure == null) {
                     for (handle in handles) handle.commit()
                 }
@@ -279,10 +354,7 @@ internal class DroplineInbound(private val host: DroplineEngine) {
                         error = reason,
                     )
                 )
-                if (!cancelled.get()) {
-                    runCatching { send(DroplineProtocol.fileComplete(transferId, false, emptyList(), reason)) }
-                }
-                return null
+                throw ReceiveFailedException(reason)
             }
             return handles.map { it.location }
         }
@@ -312,7 +384,7 @@ internal class DroplineInbound(private val host: DroplineEngine) {
             progress: TransferProgress,
             customTreeUri: String?,
             cancelled: java.util.concurrent.atomic.AtomicBoolean,
-        ): List<String>? {
+        ): List<String> {
             val receiveId = host.nextId.getAndIncrement()
             val saved = mutableListOf<String>()
             var bytesDone = 0L
@@ -325,6 +397,7 @@ internal class DroplineInbound(private val host: DroplineEngine) {
                     handle = host.callbacks.createReceivedFile(receiveId, idx, safeRel, customTreeUri)
                     handle.output.use { out ->
                         DroplineProtocol.recvStream(sock.inputStream, meta, out) { chunk ->
+                            check(!cancelled.get())
                             received += chunk
                             val now = System.currentTimeMillis()
                             if (now - lastEmit >= 80 || received == progress.bytesTotal) {
@@ -341,6 +414,7 @@ internal class DroplineInbound(private val host: DroplineEngine) {
                             }
                         }
                     }
+                    check(!cancelled.get())
                     handle.commit()
                     saved.add(handle.location)
                     bytesDone += meta.size
@@ -356,11 +430,7 @@ internal class DroplineInbound(private val host: DroplineEngine) {
                             error = reason,
                         )
                     )
-                    if (!cancelled.get()) {
-                        runCatching { send(DroplineProtocol.fileComplete(progress.transferId, false, emptyList(), reason)) }
-                        runCatching { discardIncoming() }
-                    }
-                    return null
+                    throw ReceiveFailedException(reason)
                 }
             }
             return saved
@@ -443,6 +513,8 @@ internal class DroplineInbound(private val host: DroplineEngine) {
     }
 
     private companion object {
+        const val APPROVAL_POLL_MS = 150
+        const val CANCEL_GRACE_MS = 1_000L
         const val DISCARD_TIMEOUT_MS = 5_000
         const val SHA256_HEX_CHARS = 64
     }

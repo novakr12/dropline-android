@@ -9,7 +9,18 @@ import java.io.OutputStream
 import java.nio.charset.StandardCharsets
 import java.security.MessageDigest
 
+/** A file that can never be sent as offered, unlike a connection problem that a retry may fix. */
+class UnsendableFileException(
+    message: String,
+    val retryWithoutSize: Boolean = false,
+) : IllegalStateException(message)
+
+/** The other device said no or gave up, unlike a connection problem that a retry may fix. */
+class PeerRefusedException(message: String) : IllegalStateException(message)
+
 object DroplineProtocol {
+    private const val MAX_JSON_DEPTH = 32
+
     fun writeEnvelope(out: OutputStream, env: JSONObject) {
         val payload = env.toString().toByteArray(StandardCharsets.UTF_8)
         require(payload.isNotEmpty() && payload.size <= DroplineConstants.MAX_TRUSTED_ENVELOPE_BYTES) {
@@ -34,7 +45,33 @@ object DroplineProtocol {
         }
         val buf = ByteArray(len)
         dis.readFully(buf)
-        return JSONObject(String(buf, StandardCharsets.UTF_8))
+        val json = String(buf, StandardCharsets.UTF_8)
+        requireShallow(json)
+        return JSONObject(json)
+    }
+
+    /**
+     * Android's JSON parser recurses per nesting level, so a deep message would overflow the stack.
+     * It also accepts comments, single quotes and bare words, which could hide brackets from this
+     * scan. No Dropline peer writes those, so they are refused.
+     */
+    private fun requireShallow(json: String) {
+        var depth = 0
+        var inString = false
+        var i = 0
+        while (i < json.length) {
+            when (json[i]) {
+                '\\' -> if (inString) i++
+                '"' -> {
+                    require(inString || i == 0 || json[i - 1] in " \t\r\n{[,:") { "Invalid envelope" }
+                    inString = !inString
+                }
+                '{', '[' -> if (!inString) require(++depth <= MAX_JSON_DEPTH) { "Envelope nested too deeply" }
+                '}', ']' -> if (!inString) require(--depth >= 0) { "Invalid envelope" }
+                '\'', '#', '/' -> require(inString) { "Invalid envelope" }
+            }
+            i++
+        }
     }
 
     fun hello(
@@ -244,7 +281,16 @@ object DroplineProtocol {
         }
         out.flush()
         if (sent != expectedSize) {
-            throw IllegalStateException("File size changed while sending: expected $expectedSize, sent $sent")
+            throw UnsendableFileException(
+                "File size changed while sending: expected $expectedSize, sent $sent",
+                retryWithoutSize = true,
+            )
+        }
+        if (input.read(buf, 0, 1) > 0) {
+            throw UnsendableFileException(
+                "File size changed while sending: stream exceeds expected $expectedSize bytes",
+                retryWithoutSize = true,
+            )
         }
     }
 
@@ -293,7 +339,16 @@ object DroplineProtocol {
         }
         out.flush()
         if (sent != expectedSize) {
-            throw IllegalStateException("File size changed while sending: expected $expectedSize, sent $sent")
+            throw UnsendableFileException(
+                "File size changed while sending: expected $expectedSize, sent $sent",
+                retryWithoutSize = true,
+            )
+        }
+        if (input.read(buf, 0, 1) > 0) {
+            throw UnsendableFileException(
+                "File size changed while sending: stream exceeds expected $expectedSize bytes",
+                retryWithoutSize = true,
+            )
         }
         return bytesToHex(digest.digest())
     }

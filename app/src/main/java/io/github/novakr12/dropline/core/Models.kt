@@ -80,10 +80,10 @@ data class TrustedPeer(
         if (!lanIp.isNullOrBlank()) {
             out.add(PeerEndpoint(lanIp, port, LinkKind.LAN))
         }
-        if (!directIp.isNullOrBlank()) {
+        if (!directIp.isNullOrBlank() && out.none { it.host == directIp }) {
             out.add(PeerEndpoint(directIp, port, LinkKind.DIRECT))
         }
-        if (!tailscaleIp.isNullOrBlank()) {
+        if (!tailscaleIp.isNullOrBlank() && out.none { it.host == tailscaleIp }) {
             out.add(PeerEndpoint(tailscaleIp, port, LinkKind.TAILSCALE))
         }
         if (!magicDns.isNullOrBlank() && out.none { it.host == magicDns }) {
@@ -297,7 +297,7 @@ private val WINDOWS_RESERVED_STEMS: Set<String> = buildSet {
     }
 }
 
-private fun isWindowsReservedName(segment: String): Boolean {
+internal fun isWindowsReservedName(segment: String): Boolean {
     val stem = segment.substringBefore('.').trimEnd().uppercase(Locale.ROOT)
     return stem in WINDOWS_RESERVED_STEMS
 }
@@ -390,6 +390,8 @@ fun selectBestNetworkIps(candidates: List<Pair<String, String>>): NetworkIps {
         val b3 = parts[3].toIntOrNull() ?: continue
         if (b0 !in 0..255 || b1 !in 0..255 || b2 !in 0..255 || b3 !in 0..255) continue
         if (b0 == 100 && b1 in 64..127) {
+            // Mobile carriers hand out addresses from the same range.
+            if (isCellularIface(ifaceName)) continue
             if (tsIp == null) tsIp = host
         } else if (isPrivateIpv4(b0, b1) && !isIgnoredAndroidLanIface(ifaceName)) {
             val lower = ifaceName.lowercase(Locale.ROOT)
@@ -408,16 +410,23 @@ fun selectBestNetworkIps(candidates: List<Pair<String, String>>): NetworkIps {
     return NetworkIps(bestLan?.second, tsIp)
 }
 
-private fun isIgnoredAndroidLanIface(name: String): Boolean {
+private val CELLULAR_IFACE_PREFIXES = listOf("rmnet", "v4-rmnet", "ccmni", "clat", "pdp")
+private val IGNORED_LAN_IFACE_PREFIXES = listOf(
+    "tun", "tap", "wg", "tailscale", "mullvad", "proton",
+    "dummy", "lo", "docker", "br-", "veth",
+)
+private val IGNORED_LAN_IFACE_SUBSTRINGS = listOf("vpn", "wireguard", "mullvad", "proton")
+
+private fun isCellularIface(name: String): Boolean {
     val lower = name.trim().lowercase(Locale.ROOT)
-    val prefixes = listOf(
-        "tun", "tap", "wg", "tailscale", "mullvad", "proton",
-        "rmnet", "v4-rmnet", "ccmni", "clat", "pdp", "dummy",
-        "lo", "docker", "br-", "veth",
-    )
-    if (prefixes.any { lower.startsWith(it) }) return true
-    val substrings = listOf("vpn", "wireguard", "mullvad", "proton")
-    return substrings.any { lower.contains(it) }
+    return CELLULAR_IFACE_PREFIXES.any { lower.startsWith(it) }
+}
+
+private fun isIgnoredAndroidLanIface(name: String): Boolean {
+    if (isCellularIface(name)) return true
+    val lower = name.trim().lowercase(Locale.ROOT)
+    if (IGNORED_LAN_IFACE_PREFIXES.any { lower.startsWith(it) }) return true
+    return IGNORED_LAN_IFACE_SUBSTRINGS.any { lower.contains(it) }
 }
 
 private fun isPrivateIpv4(b0: Int, b1: Int): Boolean {

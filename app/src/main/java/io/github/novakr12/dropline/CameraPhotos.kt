@@ -11,13 +11,14 @@ import android.provider.MediaStore
 import androidx.core.content.ContextCompat
 import io.github.novakr12.dropline.core.BackupItem
 import io.github.novakr12.dropline.core.CAMERA_FOLDER
+import io.github.novakr12.dropline.core.isWindowsReservedName
 import io.github.novakr12.dropline.core.photoFolder
 import java.io.IOException
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 
-private val UNSAFE_NAME_CHARS = Regex("[\\\\/:*?\"<>|\\p{Cntrl}]")
+internal val UNSAFE_NAME_CHARS = Regex("[\\\\/:*?\"<>|\\p{Cntrl}]")
 
 val photoPermissions: Array<String> = when {
     Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU -> arrayOf(
@@ -57,11 +58,11 @@ fun Context.findPhotos(deviceName: String, folders: Set<String>): List<BackupIte
         val modified = it.getLong(3)
         val taken = it.getLong(4).takeIf { ms -> ms > 0 } ?: (modified * 1000)
         val dir = if (folder == CAMERA_FOLDER) device else "$device/${safeName(folder.substringAfterLast('/'))}"
-        val size = it.getLong(2)
+        val size = if (it.isNull(2)) null else it.getLong(2).takeIf { bytes -> bytes > 0L }
         BackupItem(
-            key = "$name|$size|$modified",
+            key = "$name|${size ?: 0L}|$modified",
             relPath = "$dir/${month.format(Date(taken))}/$name",
-            size = size.takeIf { bytes -> bytes >= 0L },
+            size = size,
             open = { openOriginal(uri) },
         )
     }
@@ -97,4 +98,7 @@ private fun Context.openOriginal(uri: Uri) = contentResolver.openInputStream(
     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) MediaStore.setRequireOriginal(uri) else uri
 ) ?: throw IOException("Cannot read $uri")
 
-private fun safeName(name: String) = name.replace(UNSAFE_NAME_CHARS, "_").trim(' ', '.').ifEmpty { "Android" }
+internal fun safeName(name: String): String {
+    val safe = name.replace(UNSAFE_NAME_CHARS, "_").trim(' ', '.').ifEmpty { "Android" }
+    return if (isWindowsReservedName(safe)) "_$safe" else safe
+}

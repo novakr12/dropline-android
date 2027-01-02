@@ -5,6 +5,7 @@ import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Test
+import org.json.JSONObject
 import java.io.File
 import java.nio.file.Files
 
@@ -117,7 +118,7 @@ class PeerDedupTest {
         engine.saveTrustedPeer(before)
         // Without replaceStale (address remembering, plain saves) nothing is pruned.
         engine.saveTrustedPeer(after)
-        engine.rememberPeerAddress(after.fingerprint, "192.168.1.77")
+        engine.updateTrustedPeerFromHello(after.fingerprint, JSONObject(), "192.168.1.77")
 
         assertEquals(
             setOf(before.fingerprint, after.fingerprint),

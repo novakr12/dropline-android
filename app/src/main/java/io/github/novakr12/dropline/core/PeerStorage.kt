@@ -3,19 +3,28 @@ package io.github.novakr12.dropline.core
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
+import java.io.IOException
 import java.nio.charset.StandardCharsets
 
 // Write to a sibling temp file, fsync, and rename so a crash mid-write never truncates config or peers.
 fun atomicWrite(file: File, bytes: ByteArray) {
     file.parentFile?.mkdirs()
     val tmp = File(file.parentFile, ".${file.name}.tmp")
-    tmp.outputStream().use {
-        it.write(bytes)
-        it.fd.sync()
+    try {
+        tmp.outputStream().use {
+            it.write(bytes)
+            it.fd.sync()
+        }
+    } catch (e: IOException) {
+        tmp.delete()
+        throw e
     }
     if (!tmp.renameTo(file)) {
-        file.writeBytes(bytes)
-        tmp.delete()
+        try {
+            file.writeBytes(bytes)
+        } finally {
+            tmp.delete()
+        }
     }
 }
 

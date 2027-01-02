@@ -1,6 +1,7 @@
 package io.github.novakr12.dropline.core
 
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
@@ -44,6 +45,8 @@ fun photoFolder(path: String): String {
 // instead of aborting the whole backup.
 private class UnreadableFileException(cause: Exception) : IOException(cause)
 
+private class BackupBlockedException(reason: String) : IllegalStateException(reason)
+
 private class PhotoStream(input: InputStream, private val context: CoroutineContext) : FilterInputStream(input) {
     override fun read(b: ByteArray, off: Int, len: Int): Int {
         context.ensureActive()
@@ -83,9 +86,9 @@ class PhotoBackup(
             done = total - remaining.size
             var unreadable = 0
             for ((index, item) in remaining.withIndex()) {
-                blocked()?.let { error(it) }
                 try {
-                    sendWithRetries(peerFp, item, Batch(index + 1, remaining.size))
+                    sendWithRetries(peerFp, item, Batch(index + 1, remaining.size), blocked)
+                    if (!engine.isTrusted(peerFp)) throw PeerRefusedException("Device was unpaired")
                     // Record each photo as soon as it lands so an interrupted backup resumes cleanly.
                     doneFile.appendText("${item.key}\n")
                     done++
@@ -112,10 +115,10 @@ class PhotoBackup(
         return result
     }
 
-    private suspend fun sendWithRetries(peerFp: String, item: BackupItem, batch: Batch) {
+    private suspend fun sendWithRetries(peerFp: String, item: BackupItem, batch: Batch, blocked: () -> String?) {
         val context = currentCoroutineContext()
         val name = item.relPath.substringAfterLast('/')
-        val file = OutgoingFile(item.relPath, item.size) {
+        var file = OutgoingFile(item.relPath, item.size) {
             try {
                 PhotoStream(item.open(), context)
             } catch (e: Exception) {
@@ -123,9 +126,18 @@ class PhotoBackup(
             }
         }
         for (attempt in 1..MAX_ATTEMPTS) {
+            blocked()?.let { throw BackupBlockedException(it) }
+            var checkedAt = System.nanoTime()
+            val stop = Job()
+            val cancelHandle = context[Job]?.invokeOnCompletion { stop.complete() }
             try {
-                engine.sendFiles(peerFp, listOf(file), backup = true, batch = batch) { progress ->
+                engine.sendFiles(peerFp, listOf(file), backup = true, batch = batch, stop = stop) { progress ->
                     context.ensureActive()
+                    // A Tailscale connection survives the switch from Wi-Fi to mobile data.
+                    if (System.nanoTime() - checkedAt >= BLOCKED_CHECK_NS) {
+                        blocked()?.let { throw BackupBlockedException(it) }
+                        checkedAt = System.nanoTime()
+                    }
                     _state.value = BackupState(
                         running = true,
                         message = "(${batch.number}/${batch.total}) $name",
@@ -136,11 +148,28 @@ class PhotoBackup(
                 return
             } catch (e: CancellationException) {
                 throw e
+            } catch (e: StoppedException) {
+                context.ensureActive()
+                if (attempt == MAX_ATTEMPTS) throw e
+                delay(retryDelayMs)
+            } catch (e: BackupBlockedException) {
+                throw e
             } catch (e: UnreadableFileException) {
                 throw e
+            } catch (e: PeerRefusedException) {
+                throw e
+            } catch (e: UnsendableFileException) {
+                if (!e.retryWithoutSize || file.size == null || attempt == MAX_ATTEMPTS) {
+                    throw UnreadableFileException(e)
+                }
+                // MediaStore's size can be outdated: measure the file itself instead.
+                file = file.copy(size = null)
             } catch (e: Exception) {
                 if (attempt == MAX_ATTEMPTS) throw e
                 delay(retryDelayMs)
+            } finally {
+                cancelHandle?.dispose()
+                stop.complete()
             }
         }
     }
@@ -149,5 +178,6 @@ class PhotoBackup(
 
     companion object {
         private const val MAX_ATTEMPTS = 3
+        private const val BLOCKED_CHECK_NS = 1_000_000_000L
     }
 }

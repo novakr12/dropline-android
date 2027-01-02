@@ -35,9 +35,12 @@ import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertThrows
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.io.ByteArrayInputStream
+import java.io.ByteArrayOutputStream
+import java.io.DataOutputStream
 import java.io.File
 import java.io.FileOutputStream
 import java.io.OutputStream
@@ -208,6 +211,31 @@ class ProtocolAndIdentityTest {
         val vpnPicked = selectBestNetworkIps(onlyVpn)
         assertNull(vpnPicked.lanIp)
         assertEquals("100.64.0.1", vpnPicked.tailscaleIp)
+    }
+
+    @Test
+    fun carrierAddressesAreNotTailscale() {
+        val cellular = listOf("rmnet_data0" to "100.72.3.4", "ccmni1" to "100.80.1.2")
+        assertNull(selectBestNetworkIps(cellular).tailscaleIp)
+        assertEquals("100.107.170.65", selectBestNetworkIps(cellular + ("tun0" to "100.107.170.65")).tailscaleIp)
+    }
+
+    @Test
+    fun deeplyNestedMessagesAreRefusedBeforeParsing() {
+        fun read(json: String): JSONObject {
+            val framed = ByteArrayOutputStream()
+            val bytes = json.toByteArray()
+            DataOutputStream(framed).run { writeInt(bytes.size); write(bytes) }
+            return DroplineProtocol.readEnvelope(framed.toByteArray().inputStream())
+        }
+        val deep = "[".repeat(60_000)
+        // Android's parser also takes comments, single quotes and bare words, which can hide brackets.
+        for (json in listOf("""{"a":$deep""", """{/*"*/"a":$deep""", """{'"':$deep""", """{a":$deep""", "{#\"\n\"a\":$deep")) {
+            assertThrows(IllegalArgumentException::class.java) { read(json) }
+        }
+
+        val text = "$deep \\ \" ' # // {"
+        assertEquals(text, read(DroplineProtocol.notePush(text).toString()).getString("text"))
     }
 
     @Test

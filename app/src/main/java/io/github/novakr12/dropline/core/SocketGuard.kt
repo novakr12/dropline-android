@@ -1,6 +1,7 @@
 package io.github.novakr12.dropline.core
 
 import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.DisposableHandle
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
@@ -62,6 +63,11 @@ class SocketGuard(private val stallTimeoutMs: Long, private val stop: Job = Job(
 
     @Synchronized
     fun checkOpen() = check(!closed) { "Stopped" }
+
+    val isStopped: Boolean
+        get() = stopped || stop.isCompleted
+
+    fun onStop(block: () -> Unit): DisposableHandle = stop.invokeOnCompletion { block() }
 
     @Synchronized
     fun track(sock: Socket) {

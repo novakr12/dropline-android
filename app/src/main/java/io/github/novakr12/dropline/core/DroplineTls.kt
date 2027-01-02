@@ -78,12 +78,12 @@ object DroplineTls {
     ): Triple<SSLSocket, LinkKind, String> {
         require(endpoints.isNotEmpty()) { "No reachable endpoints for peer" }
         val sorted = endpoints.sortedBy { it.kind.priority }
-        val hasFallback = sorted.size > 1
         var lastError: Exception? = null
 
         for ((idx, ep) in sorted.withIndex()) {
-            // Use a short LAN timeout when a fallback (like Tailscale) is available so off-LAN connects fail fast.
-            val timeoutMs = if (ep.kind == LinkKind.LAN && hasFallback && idx == 0) 400 else 3000
+            // Use a short LAN timeout whenever another endpoint remains as a fallback so stale LAN IPs fail fast.
+            val hasLaterFallback = idx < sorted.lastIndex
+            val timeoutMs = if (ep.kind == LinkKind.LAN && hasLaterFallback) 400 else 3000
             val raw = Socket()
             onSocket(raw)
             try {
