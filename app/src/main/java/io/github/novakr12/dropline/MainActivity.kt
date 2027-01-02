@@ -126,7 +126,9 @@ class MainActivity : AppCompatActivity() {
                     Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION,
                 )
             }
-            engine.respondRequestTo(reqId, uri.toString())
+            if (!engine.respondRequestTo(reqId, uri.toString())) {
+                showToast("The request expired. Ask the sender to try again.", true)
+            }
         }
     }
 
@@ -226,7 +228,7 @@ class MainActivity : AppCompatActivity() {
             onCancel = { id -> engine.cancelTransfer(id) },
             onDismiss = { engine.clearTransfer() },
             onOpenFile = { location -> openReceivedFile(location)?.let { showToast(it, true) } },
-            onOpenFolder = { openReceivedFolder()?.let { showToast(it, true) } },
+            onOpenFolder = { location -> openReceivedFolder(location)?.let { showToast(it, true) } },
         )
         localFpText = findViewById(R.id.localFpText)
         localIpsText = findViewById(R.id.localIpsText)
@@ -269,8 +271,8 @@ class MainActivity : AppCompatActivity() {
             onOpen = { location ->
                 openReceivedFile(location)?.let { showToast(it, true) }
             },
-            onOpenFolder = {
-                openReceivedFolder()?.let { showToast(it, true) }
+            onOpenFolder = { location ->
+                openReceivedFolder(location)?.let { showToast(it, true) }
             },
         )
         activityRecycler.layoutManager = LinearLayoutManager(this)
@@ -298,14 +300,7 @@ class MainActivity : AppCompatActivity() {
             }
             if (txt.isEmpty()) return@setOnClickListener
             input.setText("")
-            lifecycleScope.launch {
-                runCatching { engine.sendNote(fp, txt) }
-                    .onSuccess { showToast("Note sent via ${it.label}", false) }
-                    .onFailure {
-                        if (input.text.isEmpty()) input.setText(txt)
-                        showToast(it.message ?: "Failed", true)
-                    }
-            }
+            app.sendNote(fp, txt)
         }
         findViewById<View>(R.id.btnSendUrl).setOnClickListener {
             val input = findViewById<EditText>(R.id.quickInput)
@@ -327,14 +322,7 @@ class MainActivity : AppCompatActivity() {
                 return@setOnClickListener
             }
             input.setText("")
-            lifecycleScope.launch {
-                runCatching { engine.sendUrl(fp, validUrl) }
-                    .onSuccess { showToast("Link opened via ${it.label}", false) }
-                    .onFailure {
-                        if (input.text.isEmpty()) input.setText(raw)
-                        showToast(it.message ?: "Failed", true)
-                    }
-            }
+            app.sendUrl(fp, validUrl, raw)
         }
 
         findViewById<View>(R.id.btnScanQr).setOnClickListener {
@@ -346,7 +334,7 @@ class MainActivity : AppCompatActivity() {
             val target = input.text.toString().trim()
             if (target.isEmpty()) return@setOnClickListener
             input.setText("")
-            pairWith(target) { if (input.text.isEmpty()) input.setText(target) }
+            pairWith(target, restoreTarget = true)
         }
         findViewById<View>(R.id.btnCopyUri).setOnClickListener {
             copyText(engine.pairingUri(), "Pairing URI copied")
@@ -558,6 +546,34 @@ class MainActivity : AppCompatActivity() {
                 }
             }
         }
+        // Collect one-shot UI events in RESUMED so EditText restorations run after onRestoreInstanceState.
+        lifecycleScope.launch {
+            repeatOnLifecycle(Lifecycle.State.RESUMED) {
+                app.uiEvents.collect { pending ->
+                    for (item in pending) {
+                        app.consumeUiEvent(item.id)
+                        when (val event = item.event) {
+                            is DroplineApp.UiEvent.Toast -> showToast(event.message, event.isError)
+                            is DroplineApp.UiEvent.Paired -> {
+                                selectPeer(event.peerFp)
+                                showToast("Paired with ${event.peerName} (SAS ${event.sas})", false)
+                                selectTab(0)
+                            }
+                            is DroplineApp.UiEvent.PairFailed -> {
+                                val input = findViewById<EditText>(R.id.manualPairInput)
+                                if (input.text.isEmpty()) input.setText(event.target)
+                                showToast(event.message, true)
+                            }
+                            is DroplineApp.UiEvent.QuickSendFailed -> {
+                                val input = findViewById<EditText>(R.id.quickInput)
+                                if (input.text.isEmpty()) input.setText(event.text)
+                                showToast(event.message, true)
+                            }
+                        }
+                    }
+                }
+            }
+        }
     }
 
     internal fun showTransfer(prog: TransferProgress?) = transferCardController.showTransfer(prog)
@@ -604,8 +620,7 @@ class MainActivity : AppCompatActivity() {
                 }
             )
             .setPositiveButton("Unpair") { _, _ ->
-                engine.unpair(peer.fingerprint)
-                app.photoBackup.forget(peer.fingerprint)
+                app.unpairAndForgetBackup(peer.fingerprint)
             }
             .setNegativeButton("Cancel", null)
             .show()
@@ -760,20 +775,8 @@ class MainActivity : AppCompatActivity() {
         if (idx == 2) updateLocalPairCard()
     }
 
-    private fun pairWith(target: String, displayName: String? = null, onFailed: () -> Unit = {}) {
-        if (engine.pairProgress.value != null) return
-        lifecycleScope.launch {
-            runCatching { engine.pairTarget(target, displayName) }
-                .onSuccess { (peer, sas) ->
-                    selectPeer(peer.fingerprint)
-                    showToast("Paired with ${peer.name} (SAS $sas)", false)
-                    selectTab(0)
-                }
-                .onFailure {
-                    onFailed()
-                    showToast(it.message ?: "Pair failed", true)
-                }
-        }
+    private fun pairWith(target: String, displayName: String? = null, restoreTarget: Boolean = false) {
+        app.pairWith(target, displayName, restoreTarget)
     }
 
     private fun sendCurrentClipboard(fp: String) {
@@ -788,11 +791,7 @@ class MainActivity : AppCompatActivity() {
             showToast("Clipboard is empty", true)
             return
         }
-        lifecycleScope.launch {
-            runCatching { engine.sendClipboardText(fp, txt) }
-                .onSuccess { showToast("Clipboard sent via ${it.label}", false) }
-                .onFailure { showToast(it.message ?: "Failed", true) }
-        }
+        app.sendClipboard(fp, txt)
     }
 
     private fun sendUris(uris: List<Uri>) {

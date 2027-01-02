@@ -6,6 +6,8 @@ import android.app.NotificationManager
 import android.content.ClipData
 import android.content.ClipDescription
 import android.content.ClipboardManager
+import android.content.Context
+import android.content.ContextWrapper
 import android.content.DialogInterface
 import android.content.Intent
 import android.content.res.Configuration
@@ -13,6 +15,9 @@ import android.net.Uri
 import android.os.Bundle
 import android.os.Looper
 import android.os.PersistableBundle
+import android.provider.DocumentsContract
+import android.text.SpannableString
+import android.text.SpannedString
 import android.view.View
 import android.view.ViewGroup
 import android.widget.CheckBox
@@ -34,6 +39,7 @@ import io.github.novakr12.dropline.core.PeerEndpoint
 import io.github.novakr12.dropline.core.PeerStorage
 import io.github.novakr12.dropline.core.TransferDirection
 import io.github.novakr12.dropline.core.TransferProgress
+import io.github.novakr12.dropline.core.nsdName
 import io.github.novakr12.dropline.core.shortFingerprint
 import io.github.novakr12.dropline.ui.ActivityAdapter
 import io.github.novakr12.dropline.ui.PeerAdapter
@@ -471,7 +477,7 @@ class ScreenTest {
         waitFor("released wake lock") { !ShadowPowerManager.getLatestWakeLock().isHeld }
         assertEquals(null, app.engine.transfer.value)
 
-        computer.engine.respondRequest(computer.engine.pending.value.single().id, true)
+        waitFor("cancelled offer removed") { computer.engine.pending.value.isEmpty() }
         computer.engine.updateConfig(asking.copy(autoAcceptPaired = true))
         val next = shareFile("next.txt").get()
         waitFor("sent file") { next.view<TextView>(R.id.shareTitle).shown() == "Sent" }
@@ -676,6 +682,165 @@ class ScreenTest {
         screen.finish()
     }
 
+    @Test
+    fun aFolderPickedAfterTheRequestExpiredSaysSo() {
+        val computer = pairedComputer("PC")
+        app.engine.updateConfig(app.engine.config.value.copy(autoAcceptPaired = false))
+        val screen = openWithLatest(BuildConfig.VERSION_NAME)
+        val sending = CoroutineScope(Dispatchers.IO).async {
+            runCatching {
+                val file = OutgoingFile("notes.txt") { "x".byteInputStream() }
+                computer.engine.sendFiles(app.engine.identity.fingerprint, listOf(file))
+            }
+        }
+        val saveTo = screen.view<View>(R.id.btnSaveTo)
+        waitFor("save to") { saveTo.isShown }
+        saveTo.performClick()
+        val picker = shadowOf(screen).nextStartedActivityForResult.intent
+        app.engine.respondRequest(app.engine.pending.value.single().id, false)
+        runBlocking { sending.await() }
+
+        val folder = Uri.parse("content://com.android.externalstorage.documents/tree/primary%3ADocuments")
+        shadowOf(screen).receiveResult(picker, Activity.RESULT_OK, Intent().setData(folder))
+
+        val toast = screen.view<TextView>(R.id.toastBar)
+        waitFor("expired message") { toast.isShown && "expired" in toast.shown() }
+        screen.finish()
+    }
+
+    @Test
+    fun aRestartedAppKeepsUnreadNotifications() {
+        app.onNote("PC", "first")
+        val restarted = DroplineApp()
+        ContextWrapper::class.java.getDeclaredMethod("attachBaseContext", Context::class.java)
+            .apply { isAccessible = true }
+            .invoke(restarted, app.baseContext)
+        restarted.onNote("PC", "second")
+
+        val shown = shadowOf(app.getSystemService(NotificationManager::class.java)).allNotifications
+            .map { it.extras.getCharSequence(Notification.EXTRA_TEXT).toString() }
+        assertEquals(setOf("first", "second"), shown.toSet())
+    }
+
+    @Test
+    fun aVeryLongDeviceNameDoesNotStopDiscovery() {
+        app.engine.updateConfig(app.engine.config.value.copy(deviceName = "手".repeat(200)))
+        app.nsd.restart()
+        assertEquals("手".repeat(83), nsdName("手".repeat(200)))
+    }
+
+    @Test
+    fun openFolderShowsTheFolderTheFilesWereSavedIn() {
+        val storage = "com.android.externalstorage.documents"
+        val saved = "content://$storage/tree/primary%3ADocuments%2FWork/document/primary%3ADocuments%2FWork%2Fa.txt"
+        val folders = mapOf(
+            saved to "primary:Documents/Work",
+            "content://media/external/downloads/7" to "primary:Download/Dropline",
+            "/storage/emulated/0/Download/Dropline/a.txt" to "primary:Download/Dropline",
+        )
+        for ((location, folder) in folders) {
+            app.onFileReceived("PC", "a.txt", listOf(location))
+            val posted = shadowOf(app.getSystemService(NotificationManager::class.java)).allNotifications.last()
+            val action = posted.actions.single { it.title == "Open Folder" }.actionIntent
+            val screen = Robolectric.buildActivity(OpenReceivedActivity::class.java, shadowOf(action).savedIntent)
+                .create().get()
+            val show = shadowOf(screen).nextStartedActivity
+            assertEquals(DocumentsContract.buildDocumentUri(storage, folder), show.data)
+            // Android refuses to start other file managers when asked to pass on access we do not hold.
+            assertEquals(0, show.flags and Intent.FLAG_GRANT_READ_URI_PERMISSION)
+        }
+    }
+
+    @Test
+    fun aFailedReceiveIsReportedWhileTheCardShowsAnotherTransfer() {
+        app.windowVisible = true
+        val failed = transfer(2, 1, finished = true).copy(transferId = "b", peerName = "Laptop", error = "disk full")
+        app.engine.publishTransfer(failed)
+        app.onReceiveFailed("Laptop", "disk full")
+        assertEquals(emptyList<DroplineApp.PendingUiEvent>(), app.uiEvents.value)
+
+        app.engine.publishTransfer(transfer(2, 1))
+        app.engine.publishTransfer(failed)
+        app.onReceiveFailed("Laptop", "disk full")
+        assertEquals(
+            listOf(DroplineApp.UiEvent.Toast("Couldn't receive from Laptop: disk full", true)),
+            app.uiEvents.value.map { it.event },
+        )
+    }
+
+    @Test
+    fun rotatingDuringPairingAndNoteSendKeepsThemRunning() {
+        val computer = TestDevice("PC").also { computers += it }
+        computer.engine.start()
+        File(app.filesDir, "update-check").writeText(BuildConfig.VERSION_NAME)
+        val controller = Robolectric.buildActivity(MainActivity::class.java).setup()
+        val screen = controller.get()
+        screen.view<EditText>(R.id.manualPairInput).setText("127.0.0.1:${computer.engine.listeningPort}")
+        screen.view<View>(R.id.btnManualPair).performClick()
+        waitFor("pair request on computer") { computer.engine.pending.value.isNotEmpty() }
+
+        // Rotate while waiting for approval and SAS confirmation.
+        val rotated = controller.recreate().get()
+        computer.engine.respondRequest(computer.engine.pending.value.first().id, true)
+        waitFor("SAS confirmation banner") {
+            rotated.view<View>(R.id.pendingBanner).isShown &&
+                rotated.view<TextView>(R.id.pendingDetail).shown().contains("SAS")
+        }
+        rotated.view<EditText>(R.id.manualPairInput).setText("127.0.0.1:1")
+        rotated.view<View>(R.id.btnManualPair).performClick()
+        waitFor("second address back with a reason") {
+            rotated.view<EditText>(R.id.manualPairInput).shown() == "127.0.0.1:1" &&
+                rotated.view<TextView>(R.id.toastBar).shown() == "Finish the current pairing first"
+        }
+        rotated.view<View>(R.id.btnAccept).performClick()
+        waitFor("paired after rotation") { app.engine.trustedPeersSnapshot().isNotEmpty() }
+
+        // Now stop the computer and send a note, rotating mid-send so the draft restores in the new activity.
+        computer.engine.stop()
+        waitFor("selected peer") { rotated.view<TextView>(R.id.sendTargetLabel).shown() == "Send to PC" }
+        rotated.view<EditText>(R.id.quickInput).setText("remember milk")
+        rotated.view<View>(R.id.btnSendNote).performClick()
+        val rotatedAgain = controller.recreate().get()
+        waitFor("restored draft") { rotatedAgain.view<EditText>(R.id.quickInput).text.toString() == "remember milk" }
+        rotatedAgain.finish()
+    }
+
+    @Test
+    fun shareScreenSurvivesProviderRefusingNameLookup() {
+        pairedComputer("PC")
+        val authority = "com.example.refusing"
+        val info = android.content.pm.ProviderInfo().apply { this.authority = authority }
+        Robolectric.buildContentProvider(RefusingProvider::class.java).create(info)
+        val uri = Uri.parse("content://$authority/items/secret.pdf")
+
+        val screen = Robolectric.buildActivity(
+            ShareReceiverActivity::class.java,
+            Intent(Intent.ACTION_SEND).putExtra(Intent.EXTRA_STREAM, uri),
+        ).setup().get()
+
+        assertFalse(screen.isFinishing)
+        assertEquals("secret.pdf", screen.view<TextView>(R.id.shareSubtitle).shown())
+        screen.finish()
+    }
+
+    @Test
+    fun sharingStyledTextSendsNoteAndLink() {
+        val computer = pairedComputer("PC")
+        val styledNote: CharSequence = SpannableString("buy milk")
+        val styledLink: CharSequence = SpannedString("https://example.com/styled")
+
+        val noteScreen = share(Intent(Intent.ACTION_SEND).putExtra(Intent.EXTRA_TEXT, styledNote)).get()
+        assertFalse(noteScreen.isFinishing)
+        waitFor("styled note") { noteScreen.view<TextView>(R.id.shareTitle).shown() == "Note sent" }
+
+        val linkScreen = share(Intent(Intent.ACTION_SEND).putExtra(Intent.EXTRA_TEXT, styledLink)).get()
+        assertFalse(linkScreen.isFinishing)
+        waitFor("styled link") { linkScreen.view<TextView>(R.id.shareTitle).shown() == "Link opened" }
+
+        assertEquals(listOf("buy milk"), computer.notes.toList())
+        assertEquals(listOf("https://example.com/styled"), computer.links.toList())
+    }
+
     private fun openWithLatest(version: String): MainActivity {
         File(app.filesDir, "update-check").writeText(version)
         return Robolectric.buildActivity(MainActivity::class.java).setup().get()
@@ -826,4 +991,25 @@ class ScreenTest {
             detail = "Note",
         ),
     )
+}
+
+class RefusingProvider : android.content.ContentProvider() {
+    override fun onCreate() = true
+    override fun query(
+        uri: Uri,
+        projection: Array<String>?,
+        selection: String?,
+        selectionArgs: Array<String>?,
+        sortOrder: String?,
+    ): android.database.Cursor = throw SecurityException("Permission Denial")
+
+    override fun getType(uri: Uri): String? = null
+    override fun insert(uri: Uri, values: android.content.ContentValues?): Uri? = null
+    override fun delete(uri: Uri, selection: String?, selectionArgs: Array<String>?) = 0
+    override fun update(
+        uri: Uri,
+        values: android.content.ContentValues?,
+        selection: String?,
+        selectionArgs: Array<String>?,
+    ) = 0
 }

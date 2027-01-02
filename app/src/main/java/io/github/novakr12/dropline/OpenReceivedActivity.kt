@@ -10,12 +10,14 @@ class OpenReceivedActivity : Activity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         val location = intent?.getStringExtra(EXTRA_LOCATION)
-        val error = if (!location.isNullOrEmpty()) openReceivedFile(location) else openReceivedFolder()
+        val showFolder = location.isNullOrEmpty() || intent.getBooleanExtra(EXTRA_SHOW_FOLDER, false)
+        val error = if (showFolder) openReceivedFolder(location) else openReceivedFile(location)
         if (error != null) Toast.makeText(this, error, Toast.LENGTH_SHORT).show()
         finish()
     }
 
     companion object {
         const val EXTRA_LOCATION = "location"
+        const val EXTRA_SHOW_FOLDER = "show_folder"
     }
 }

@@ -97,7 +97,7 @@ class PeerAdapter(
 class ActivityAdapter(
     private val onCopy: (String) -> Unit,
     private val onOpen: (String) -> Unit,
-    private val onOpenFolder: () -> Unit,
+    private val onOpenFolder: (String) -> Unit,
 ) : ListAdapter<ActivityItem, ActivityAdapter.Holder>(ActivityDiff) {
 
     private val expandedIds = mutableSetOf<Long>()
@@ -147,7 +147,7 @@ class ActivityAdapter(
         holder.openRow.visibility = if (received) View.VISIBLE else View.GONE
         holder.open.visibility = if (item.locations.size == 1) View.VISIBLE else View.GONE
         holder.open.setOnClickListener { item.locations.firstOrNull()?.let(onOpen) }
-        holder.folder.setOnClickListener { onOpenFolder() }
+        holder.folder.setOnClickListener { item.locations.firstOrNull()?.let(onOpenFolder) }
     }
 
     class Holder(v: View) : RecyclerView.ViewHolder(v) {

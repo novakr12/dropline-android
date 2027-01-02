@@ -11,7 +11,8 @@ import androidx.core.content.FileProvider
 import java.io.File
 
 private const val APK_TYPE = "application/vnd.android.package-archive"
-private const val STORAGE_AUTHORITY = "com.android.externalstorage.documents"
+internal const val STORAGE_AUTHORITY = "com.android.externalstorage.documents"
+internal const val DOWNLOADS_AUTHORITY = "com.android.providers.downloads.documents"
 
 fun Context.openReceivedFile(location: String): String? {
     val uri = if (location.startsWith("content:")) {
@@ -25,19 +26,26 @@ fun Context.openReceivedFile(location: String): String? {
         return "The file was moved or deleted"
     }
     val type = contentResolver.getType(uri) ?: "application/octet-stream"
-    if (type == APK_TYPE) return openReceivedFolder()
+    if (type == APK_TYPE) return openReceivedFolder(location)
     val view = Intent(Intent.ACTION_VIEW)
         .setDataAndType(uri, type)
         .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
     return if (tryStart(view)) null else "No app can open this file"
 }
 
-fun Context.openReceivedFolder(): String? {
-    val folder = DocumentsContract.buildDocumentUri(
-        STORAGE_AUTHORITY,
-        "primary:${Environment.DIRECTORY_DOWNLOADS}/Dropline",
-    )
-    val show = Intent(Intent.ACTION_VIEW).setDataAndType(folder, DocumentsContract.Document.MIME_TYPE_DIR)
+/** Opens the folder [location] was saved in: the one picked with "Save to…", or Downloads/Dropline. */
+fun Context.openReceivedFolder(location: String?): String? {
+    val saved = location?.let(Uri::parse)
+    val folder = if (saved != null && DocumentsContract.isTreeUri(saved)) {
+        DocumentsContract.buildDocumentUri(saved.authority, DocumentsContract.getTreeDocumentId(saved))
+    } else {
+        DocumentsContract.buildDocumentUri(
+            STORAGE_AUTHORITY,
+            "primary:${Environment.DIRECTORY_DOWNLOADS}/Dropline",
+        )
+    }
+    val show = Intent(Intent.ACTION_VIEW)
+        .setDataAndType(folder, DocumentsContract.Document.MIME_TYPE_DIR)
     val opened = tryStart(show) || tryStart(Intent(DownloadManager.ACTION_VIEW_DOWNLOADS))
     return if (opened) null else "No file manager found"
 }

@@ -16,10 +16,12 @@ import androidx.recyclerview.widget.LinearLayoutManager
 import androidx.recyclerview.widget.RecyclerView
 import io.github.novakr12.dropline.core.DiscoveredPeer
 import io.github.novakr12.dropline.core.StoppedException
+import io.github.novakr12.dropline.core.TransferProgress
 import io.github.novakr12.dropline.core.validateOpenUrl
 import io.github.novakr12.dropline.ui.resolveDisplayName
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.launch
 
 class ShareReceiverActivity : AppCompatActivity() {
@@ -29,6 +31,7 @@ class ShareReceiverActivity : AppCompatActivity() {
     private var sharedText: String? = null
     private var sending = false
     private var stop = Job()
+    private val ownProgress = MutableStateFlow<TransferProgress?>(null)
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -68,7 +71,7 @@ class ShareReceiverActivity : AppCompatActivity() {
 
         val progress = findViewById<ProgressBar>(R.id.shareProgress)
         lifecycleScope.launch {
-            engine.transfer.collect { prog ->
+            ownProgress.collect { prog ->
                 if (!sending || prog == null) return@collect
                 if (prog.bytesTotal > 0L) {
                     progress.isIndeterminate = false
@@ -92,6 +95,7 @@ class ShareReceiverActivity : AppCompatActivity() {
         if (sending) return
         sending = true
         stop = Job()
+        ownProgress.value = null
         findViewById<TextView>(R.id.btnShareClose).setText(R.string.share_cancel)
         val title = findViewById<TextView>(R.id.shareTitle)
         val subtitle = findViewById<TextView>(R.id.shareSubtitle)
@@ -106,7 +110,12 @@ class ShareReceiverActivity : AppCompatActivity() {
             val result = runCatching {
                 when {
                     sharedUris.isNotEmpty() -> {
-                        (application as DroplineApp).sendUris(peer.fingerprint, sharedUris, stop) {
+                        (application as DroplineApp).sendUris(
+                            peer.fingerprint,
+                            sharedUris,
+                            stop,
+                            onProgress = { ownProgress.value = it },
+                        ) {
                             lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)
                         }
                         "Sent"
@@ -150,7 +159,7 @@ class ShareReceiverActivity : AppCompatActivity() {
                 if (uri != null) {
                     sharedUris = listOf(uri)
                 } else {
-                    sharedText = intent.getStringExtra(Intent.EXTRA_TEXT)
+                    sharedText = intent.getCharSequenceExtra(Intent.EXTRA_TEXT)?.toString()
                 }
             }
             Intent.ACTION_SEND_MULTIPLE -> {

@@ -17,7 +17,7 @@ class TransferCardController(
     private val onCancel: (String) -> Unit,
     private val onDismiss: () -> Unit,
     private val onOpenFile: (String) -> Unit,
-    private val onOpenFolder: () -> Unit,
+    private val onOpenFolder: (String) -> Unit,
 ) {
     private val transferCard: View = root.findViewById(R.id.transferCard)
     private val transferTitle: TextView = root.findViewById(R.id.transferTitle)
@@ -83,7 +83,7 @@ class TransferCardController(
         btnOpenReceived.visibility = if (prog.saved.size == 1) View.VISIBLE else View.GONE
         btnOpenReceivedFolder.visibility = if (prog.saved.isNotEmpty()) View.VISIBLE else View.GONE
         btnOpenReceived.setOnClickListener { prog.saved.firstOrNull()?.let(onOpenFile) }
-        btnOpenReceivedFolder.setOnClickListener { onOpenFolder() }
+        btnOpenReceivedFolder.setOnClickListener { prog.saved.firstOrNull()?.let(onOpenFolder) }
     }
 
     /** Renders a per-file progress row ([group]) inside the transfer card or the backup card. */

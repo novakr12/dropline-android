@@ -21,6 +21,7 @@ import android.os.PowerManager
 import android.provider.DocumentsContract
 import android.provider.MediaStore
 import android.provider.OpenableColumns
+import android.util.LruCache
 import android.webkit.MimeTypeMap
 import android.widget.Toast
 import androidx.appcompat.app.AlertDialog
@@ -46,6 +47,8 @@ import io.github.novakr12.dropline.core.previewLine
 import io.github.novakr12.dropline.core.removeAbandonedParts
 import io.github.novakr12.dropline.core.reserveFile
 import io.github.novakr12.dropline.core.shortFingerprint
+import io.github.novakr12.dropline.ui.DOWNLOADS_AUTHORITY
+import io.github.novakr12.dropline.ui.STORAGE_AUTHORITY
 import io.github.novakr12.dropline.ui.resolveDisplayName
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -53,15 +56,31 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.async
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withTimeoutOrNull
 import java.io.File
 import java.io.FileOutputStream
 import java.io.OutputStream
 import java.util.Locale
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicLong
 
 class DroplineApp : Application(), DroplineCallbacks {
+    sealed class UiEvent {
+        data class Toast(val message: String, val isError: Boolean) : UiEvent()
+        data class Paired(val peerFp: String, val peerName: String, val sas: String) : UiEvent()
+        data class PairFailed(val target: String, val message: String) : UiEvent()
+        data class QuickSendFailed(val text: String, val message: String) : UiEvent()
+    }
+
+    data class PendingUiEvent(val id: Long, val event: UiEvent)
+
     lateinit var engine: DroplineEngine
         private set
     lateinit var nsd: NsdDiscovery
@@ -69,10 +88,19 @@ class DroplineApp : Application(), DroplineCallbacks {
     lateinit var photoBackup: PhotoBackup
         private set
     private var backupJob: Job? = null
+    private var backupTargetFp: String? = null
+    private var pairJob: Job? = null
 
     private val appScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val nextUiEventId = AtomicLong(1)
+    private val _uiEvents = MutableStateFlow<List<PendingUiEvent>>(emptyList())
+    val uiEvents: StateFlow<List<PendingUiEvent>> = _uiEvents.asStateFlow()
     private val mainHandler = Handler(Looper.getMainLooper())
-    private val notifIds = AtomicInteger(100)
+    private val notifIds by lazy { AtomicInteger(firstFreeNotificationId()) }
+
+    /** Where each received folder is saved (a document ID for "Save to…"), by receive and relative path. */
+    private val savedFolders = LruCache<String, String>(1_000)
+    private val startupCleanupDone = CountDownLatch(1)
     private var awakeJobs = 0
     private var receiverServiceRunning = false
 
@@ -104,7 +132,11 @@ class DroplineApp : Application(), DroplineCallbacks {
             }
         }
         appScope.launch {
-            removeAbandonedParts(legacyDownloadDir())
+            try {
+                removeAbandonedParts(legacyDownloadDir())
+            } finally {
+                startupCleanupDone.countDown()
+            }
             engine.start()
             nsd.start()
         }
@@ -134,20 +166,101 @@ class DroplineApp : Application(), DroplineCallbacks {
     }
 
     fun startPhotoBackup(peerFp: String, everything: Boolean) {
-        if (backupJob?.isCompleted == false) return
-        backupJob = appScope.launch {
-            keepAwake("dropline:photo-backup") { stayAwake ->
-                if (everything) photoBackup.forget(peerFp)
-                val result = photoBackup.run(
-                    peerFp,
-                    findItems = { findPhotos(engine.config.value.deviceName, engine.config.value.photoFolders) },
-                    blocked = {
-                        stayAwake()
-                        if (isOnWifi()) null else "connect to Wi-Fi to continue"
-                    },
-                )
-                postNotification("Photo backup", result)
+        synchronized(this) {
+            if (backupJob?.isCompleted == false) return
+            backupTargetFp = peerFp.lowercase(Locale.ROOT)
+            backupJob = appScope.launch {
+                try {
+                    keepAwake("dropline:photo-backup") { stayAwake ->
+                        if (everything) photoBackup.forget(peerFp)
+                        val result = photoBackup.run(
+                            peerFp,
+                            findItems = { findPhotos(engine.config.value.deviceName, engine.config.value.photoFolders) },
+                            blocked = {
+                                stayAwake()
+                                if (isOnWifi()) null else "connect to Wi-Fi to continue"
+                            },
+                        )
+                        postNotification("Photo backup", result)
+                    }
+                } finally {
+                    synchronized(this@DroplineApp) {
+                        if (backupTargetFp == peerFp.lowercase(Locale.ROOT)) {
+                            backupTargetFp = null
+                        }
+                    }
+                }
             }
+        }
+    }
+
+    /** Unpairs [peerFp], stopping any active backup to it first so its history is not recreated. */
+    fun unpairAndForgetBackup(peerFp: String) {
+        engine.unpair(peerFp)
+        val key = peerFp.lowercase(Locale.ROOT)
+        val runningForPeer = synchronized(this) {
+            if (backupTargetFp == key) backupJob?.takeIf { !it.isCompleted } else null
+        }
+        if (runningForPeer == null) {
+            photoBackup.forget(peerFp)
+        } else {
+            runningForPeer.cancel()
+            appScope.launch {
+                runningForPeer.join()
+                photoBackup.forget(peerFp)
+            }
+        }
+    }
+
+    private fun postUiEvent(event: UiEvent) {
+        val entry = PendingUiEvent(nextUiEventId.getAndIncrement(), event)
+        _uiEvents.update { (it + entry).takeLast(32) }
+    }
+
+    fun consumeUiEvent(id: Long) {
+        _uiEvents.update { list -> list.filterNot { it.id == id } }
+    }
+
+    fun pairWith(target: String, displayName: String? = null, restoreTarget: Boolean = false) {
+        synchronized(this) {
+            if (pairJob?.isCompleted == false || engine.pairProgress.value != null) {
+                postPairFailure(target, "Finish the current pairing first", restoreTarget)
+                return
+            }
+            pairJob = appScope.launch {
+                runCatching { engine.pairTarget(target, displayName) }
+                    .onSuccess { (peer, sas) ->
+                        postUiEvent(UiEvent.Paired(peer.fingerprint, peer.name, sas))
+                    }
+                    .onFailure { err -> postPairFailure(target, err.message ?: "Pair failed", restoreTarget) }
+            }
+        }
+    }
+
+    private fun postPairFailure(target: String, message: String, restoreTarget: Boolean) =
+        postUiEvent(if (restoreTarget) UiEvent.PairFailed(target, message) else UiEvent.Toast(message, true))
+
+    fun sendNote(peerFp: String, text: String) {
+        appScope.launch {
+            runCatching { engine.sendNote(peerFp, text) }
+                .onSuccess { postUiEvent(UiEvent.Toast("Note sent via ${it.label}", false)) }
+                .onFailure { postUiEvent(UiEvent.QuickSendFailed(text, it.message ?: "Failed")) }
+        }
+    }
+
+    fun sendUrl(peerFp: String, validUrl: String, rawInput: String) {
+        appScope.launch {
+            runCatching { engine.sendUrl(peerFp, validUrl) }
+                .onSuccess { postUiEvent(UiEvent.Toast("Link opened via ${it.label}", false)) }
+                .onFailure { postUiEvent(UiEvent.QuickSendFailed(rawInput, it.message ?: "Failed")) }
+        }
+    }
+
+    fun sendClipboard(peerFp: String, text: String) {
+        appScope.launch {
+            runCatching { engine.sendClipboardText(peerFp, text) }
+                .onSuccess { postUiEvent(UiEvent.Toast("Clipboard sent via ${it.label}", false)) }
+                .onFailure { postUiEvent(UiEvent.Toast(it.message ?: "Failed", true)) }
         }
     }
 
@@ -155,6 +268,7 @@ class DroplineApp : Application(), DroplineCallbacks {
         peerFp: String,
         uris: List<Uri>,
         stop: Job = Job(),
+        onProgress: ((TransferProgress) -> Unit)? = null,
         senderVisible: () -> Boolean = { windowVisible },
     ): List<String> {
         uris.forEach { uri ->
@@ -170,7 +284,10 @@ class DroplineApp : Application(), DroplineCallbacks {
                                 ?: throw IllegalStateException("Cannot read selected file")
                         }
                     }
-                    engine.sendFiles(peerFp, files, stop = stop)
+                    engine.sendFiles(peerFp, files, stop = stop) { progress ->
+                        engine.publishTransfer(progress)
+                        onProgress?.invoke(progress)
+                    }
                 }
             } finally {
                 uris.forEach { uri ->
@@ -256,15 +373,21 @@ class DroplineApp : Application(), DroplineCallbacks {
         customTreeUri: String?,
     ): ReceivedFileHandle {
         val baseName = File(relPath).name.ifBlank { "file-$index" }
-        if (customTreeUri != null) return createReceivedFileInTree(customTreeUri, relPath, baseName)
+        if (customTreeUri != null) return createReceivedFileInTree(customTreeUri, receiveId, relPath, baseName)
+        val folder = relPath.substringBeforeLast('/', "")
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             val resolver = contentResolver
             val values = ContentValues().apply {
                 put(MediaStore.Downloads.DISPLAY_NAME, baseName)
-                put(MediaStore.Downloads.RELATIVE_PATH, "${Environment.DIRECTORY_DOWNLOADS}/Dropline")
+                put(MediaStore.Downloads.RELATIVE_PATH, DOWNLOADS_PATH + freeFolder(receiveId, folder))
                 put(MediaStore.Downloads.IS_PENDING, 1)
             }
-            val uri = resolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values)
+            val insert = { resolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values) }
+            val uri = runCatching(insert).getOrNull()
+                ?: run {
+                    values.put(MediaStore.Downloads.DISPLAY_NAME, unusedName(baseName))
+                    insert()
+                }
                 ?: throw IllegalStateException("Failed to create download entry for $baseName")
             val out = resolver.openOutputStream(uri)
                 ?: throw IllegalStateException("Failed to open output stream for $baseName")
@@ -273,7 +396,12 @@ class DroplineApp : Application(), DroplineCallbacks {
                 override val location: String = uri.toString()
                 override fun commit() {
                     val done = ContentValues().apply { put(MediaStore.Downloads.IS_PENDING, 0) }
-                    resolver.update(uri, done, null, null)
+                    try {
+                        resolver.update(uri, done, null, null)
+                    } catch (_: RuntimeException) {
+                        done.put(MediaStore.Downloads.DISPLAY_NAME, unusedName(baseName))
+                        resolver.update(uri, done, null, null)
+                    }
                 }
 
                 override fun abort() {
@@ -284,6 +412,7 @@ class DroplineApp : Application(), DroplineCallbacks {
                 }
             }
         } else {
+            startupCleanupDone.await(2, TimeUnit.SECONDS)
             val dir = legacyDownloadDir()
             dir.mkdirs()
             val part = File(dir, ".$receiveId-$index.part")
@@ -293,7 +422,8 @@ class DroplineApp : Application(), DroplineCallbacks {
                 private var target: File? = null
                 override val location: String get() = target?.absolutePath.orEmpty()
                 override fun commit() {
-                    val reserved = reserveFile(dir, baseName).also { target = it }
+                    val reserved = reserveFile(File(dir, freeFolder(receiveId, folder)).apply { mkdirs() }, baseName)
+                        .also { target = it }
                     if (!part.renameTo(reserved)) {
                         part.copyTo(reserved, overwrite = true)
                         part.delete()
@@ -308,6 +438,37 @@ class DroplineApp : Application(), DroplineCallbacks {
         }
     }
 
+    /** The path to save [folder] under, with names already taken by a file numbered: "notes (1)/". */
+    private fun freeFolder(receiveId: Long, folder: String): String {
+        var saved = ""
+        var key = "$receiveId"
+        for (segment in folder.split('/').filter { it.isNotEmpty() }) {
+            key += "/$segment"
+            val parent = saved
+            // Looked up once, so the whole receive lands in the same folder.
+            saved = savedFolders.get(key) ?: generateSequence(0) { it + 1 }
+                .map { n -> if (n == 0) segment else "$segment ($n)" }
+                .first { !isSavedFile(parent, it) }
+                .let { "$parent$it/" }
+                .also { savedFolders.put(key, it) }
+        }
+        return saved
+    }
+
+    private fun isSavedFile(folder: String, name: String): Boolean {
+        if (File(legacyDownloadDir(), folder + name).isFile) return true
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) return false
+        // Android 10 hides the path itself; folders are listed here too, but without a type.
+        return contentResolver.query(
+            MediaStore.Downloads.EXTERNAL_CONTENT_URI,
+            arrayOf(MediaStore.Downloads._ID),
+            "${MediaStore.Downloads.RELATIVE_PATH} = ? AND ${MediaStore.Downloads.DISPLAY_NAME} = ? " +
+                "AND ${MediaStore.Downloads.MIME_TYPE} IS NOT NULL",
+            arrayOf(DOWNLOADS_PATH + folder, name),
+            null,
+        )?.use { it.count > 0 } ?: false
+    }
+
     /**
      * Writes one received file into the folder the user picked with "Save to…", recreating the
      * sender's relative folders inside that SAF tree. The provider picks the final document name,
@@ -315,14 +476,19 @@ class DroplineApp : Application(), DroplineCallbacks {
      */
     private fun createReceivedFileInTree(
         customTreeUri: String,
+        receiveId: Long,
         relPath: String,
         baseName: String,
     ): ReceivedFileHandle {
         val tree = Uri.parse(customTreeUri)
         var dirDocId = DocumentsContract.getTreeDocumentId(tree)
         val parts = relPath.split('/').filter { it.isNotEmpty() }
+        var folder = "$receiveId"
         for (segment in parts.dropLast(1)) {
-            dirDocId = findOrCreateSubdir(tree, dirDocId, segment)
+            folder += "/$segment"
+            // The provider may have stored the folder under another name, so it is looked up only once.
+            dirDocId = savedFolders.get(folder)
+                ?: findOrCreateSubdir(tree, dirDocId, segment).also { savedFolders.put(folder, it) }
         }
         val ext = baseName.substringAfterLast('.', "").lowercase(Locale.ROOT)
         val mime = if (ext.isNotEmpty()) {
@@ -331,20 +497,48 @@ class DroplineApp : Application(), DroplineCallbacks {
             "application/octet-stream"
         }
         val parentUri = DocumentsContract.buildDocumentUriUsingTree(tree, dirDocId)
-        val docUri = DocumentsContract.createDocument(contentResolver, parentUri, mime, baseName)
-            ?: throw IllegalStateException("Failed to create $baseName in chosen folder")
+        // Phone storage takes the type from the final name; cloud storage may keep the one given here.
+        val docMime = if (tree.authority == STORAGE_AUTHORITY) "application/octet-stream" else mime
+        val createDoc = { suffix: String ->
+            val create = { name: String ->
+                DocumentsContract.createDocument(contentResolver, parentUri, docMime, name + suffix)
+            }
+            runCatching { create(baseName) }.getOrNull()
+                ?: create(unusedName(baseName))
+                ?: throw IllegalStateException("Failed to create $baseName in chosen folder")
+        }
+        var usePart = tree.authority == STORAGE_AUTHORITY || tree.authority == DOWNLOADS_AUTHORITY
+        var docUri = createDoc(if (usePart) ".part" else "")
+        if (usePart && !canRename(docUri)) {
+            usePart = false
+            runCatching { DocumentsContract.deleteDocument(contentResolver, docUri) }
+            docUri = createDoc("")
+        }
         val out = contentResolver.openOutputStream(docUri)
             ?: throw IllegalStateException("Failed to open output stream for $baseName")
         return object : ReceivedFileHandle {
             override val output: OutputStream = out
-            override val location: String = docUri.toString()
-            override fun commit() {}
+            override val location: String get() = docUri.toString()
+            override fun commit() {
+                if (!usePart) return
+                val rename = { name: String -> DocumentsContract.renameDocument(contentResolver, docUri, name) }
+                docUri = runCatching { rename(baseName) }.getOrNull()
+                    ?: rename(unusedName(baseName))
+                    ?: throw IllegalStateException("Failed to save $baseName in chosen folder")
+            }
 
             override fun abort() {
                 runCatching { DocumentsContract.deleteDocument(contentResolver, docUri) }
             }
         }
     }
+
+    private fun canRename(document: Uri): Boolean = runCatching {
+        contentResolver.query(document, arrayOf(DocumentsContract.Document.COLUMN_FLAGS), null, null)?.use {
+            val flags = it.getColumnIndexOrThrow(DocumentsContract.Document.COLUMN_FLAGS)
+            it.moveToFirst() && it.getInt(flags) and DocumentsContract.Document.FLAG_SUPPORTS_RENAME != 0
+        }
+    }.getOrNull() ?: false
 
     /** The document ID of the child folder [name] under [dirDocId], creating it when missing. */
     private fun findOrCreateSubdir(tree: Uri, dirDocId: String, name: String): String {
@@ -354,16 +548,21 @@ class DroplineApp : Application(), DroplineCallbacks {
             DocumentsContract.Document.COLUMN_DISPLAY_NAME,
             DocumentsContract.Document.COLUMN_MIME_TYPE,
         )
-        contentResolver.query(children, projection, null, null, null)?.use { cursor ->
+        val folders = mutableListOf<Pair<String, String>>()
+        contentResolver.query(children, projection, null, null)?.use { cursor ->
             val idCol = cursor.getColumnIndex(DocumentsContract.Document.COLUMN_DOCUMENT_ID)
             val nameCol = cursor.getColumnIndex(DocumentsContract.Document.COLUMN_DISPLAY_NAME)
             val mimeCol = cursor.getColumnIndex(DocumentsContract.Document.COLUMN_MIME_TYPE)
             if (idCol < 0 || nameCol < 0 || mimeCol < 0) return@use
             while (cursor.moveToNext()) {
                 val isFolder = cursor.getString(mimeCol) == DocumentsContract.Document.MIME_TYPE_DIR
-                if (isFolder && cursor.getString(nameCol) == name) return cursor.getString(idCol)
+                if (isFolder) folders += cursor.getString(nameCol).orEmpty() to cursor.getString(idCol)
             }
         }
+        val storedName = name.replace(UNSAFE_NAME_CHARS, "_")
+        val existing = folders.firstOrNull { it.first == name }
+            ?: folders.firstOrNull { it.first.equals(storedName, ignoreCase = true) }
+        if (existing != null) return existing.second
         val parentUri = DocumentsContract.buildDocumentUriUsingTree(tree, dirDocId)
         val created = DocumentsContract.createDocument(
             contentResolver,
@@ -408,7 +607,7 @@ class DroplineApp : Application(), DroplineCallbacks {
         val id = notifIds.getAndIncrement()
         val actions = buildList {
             if (locations.size == 1) add("Open" to openReceivedIntent(id + 20_000, locations.first()))
-            if (locations.isNotEmpty()) add("Open Folder" to openReceivedIntent(id + 30_000, null))
+            if (locations.isNotEmpty()) add("Open Folder" to openReceivedIntent(id + 30_000, locations.first(), showFolder = true))
         }
         postNotification(
             "From $peerName",
@@ -419,10 +618,11 @@ class DroplineApp : Application(), DroplineCallbacks {
         )
     }
 
-    private fun openReceivedIntent(requestCode: Int, location: String?): PendingIntent {
+    private fun openReceivedIntent(requestCode: Int, location: String, showFolder: Boolean = false): PendingIntent {
         val intent = Intent(this, OpenReceivedActivity::class.java).apply {
             addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-            if (location != null) putExtra(OpenReceivedActivity.EXTRA_LOCATION, location)
+            putExtra(OpenReceivedActivity.EXTRA_LOCATION, location)
+            putExtra(OpenReceivedActivity.EXTRA_SHOW_FOLDER, showFolder)
         }
         return PendingIntent.getActivity(
             this,
@@ -442,6 +642,16 @@ class DroplineApp : Application(), DroplineCallbacks {
             openIntent,
             PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
         )
+    }
+
+    override fun onReceiveFailed(peerName: String, reason: String) {
+        val shown = engine.transfer.value
+        if (!windowVisible) {
+            postNotification("Couldn't receive from $peerName", reason)
+        } else if (shown?.peerName != peerName || shown.error != reason) {
+            // The card shows another transfer, so this failure would go unseen.
+            postUiEvent(UiEvent.Toast("Couldn't receive from $peerName: $reason", true))
+        }
     }
 
     override fun onPaired(peerName: String) {
@@ -525,10 +735,6 @@ class DroplineApp : Application(), DroplineCallbacks {
     private fun showTransferProgress(progress: TransferProgress?) {
         if (progress == null || progress.finished) {
             cancelProgress(TRANSFER_NOTIF_ID)
-            val error = progress?.error
-            if (progress != null && error != null && progress.direction == TransferDirection.RECEIVE && !windowVisible) {
-                postNotification("Couldn't receive from ${progress.peerName}", error)
-            }
             return
         }
         val title = if (progress.direction == TransferDirection.SEND) {
@@ -582,6 +788,13 @@ class DroplineApp : Application(), DroplineCallbacks {
         (getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager).cancel(id)
     }
 
+    /** Notifications outlive the process, so a new one must not reuse the number of one still showing. */
+    private fun firstFreeNotificationId(): Int {
+        val shown = (getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager).activeNotifications
+        // Android adds a tagged group summary of its own with the highest possible number.
+        return maxOf(FIRST_NOTIF_ID, (shown.filter { it.tag == null }.maxOfOrNull { it.id } ?: 0) + 1)
+    }
+
     private fun postNotification(
         title: String,
         body: String,
@@ -618,12 +831,14 @@ class DroplineApp : Application(), DroplineCallbacks {
     }
 
     companion object {
+        private val DOWNLOADS_PATH = "${Environment.DIRECTORY_DOWNLOADS}/Dropline/"
         private const val WAKE_LOCK_MS = 30 * 60_000L
         private const val ONLINE_CHECK_MS = 1_000L
         private const val REQUEST_NOTIF_ID = 2
         private const val CLIPBOARD_NOTIF_ID = 3
         private const val TRANSFER_NOTIF_ID = 4
         private const val BACKUP_NOTIF_ID = 5
+        private const val FIRST_NOTIF_ID = 100
         private const val PROGRESS_EVERY_MS = 500L
         private const val MAX_COPY_ACTION_CHARS = 100_000
         const val CHANNEL_BG = "dropline_bg"
@@ -632,17 +847,29 @@ class DroplineApp : Application(), DroplineCallbacks {
     }
 }
 
+private val uniqueNameSeq = AtomicLong(1)
+
+/** Android gives up after about 32 files called "name (n)". */
+private fun unusedName(name: String): String {
+    val file = File(name)
+    val ext = file.extension
+    val suffix = " (${System.currentTimeMillis()}-${uniqueNameSeq.getAndIncrement()})"
+    return if (ext.isEmpty()) name + suffix else file.nameWithoutExtension + suffix + ".$ext"
+}
+
 /**
  * The size of the content behind [uri], or `null` when the provider does not know it. Knowing it
  * lets the engine stream the file once and hash it on the way instead of reading it twice.
  */
-private fun resolveFileSize(resolver: ContentResolver, uri: Uri): Long? {
-    resolver.query(uri, arrayOf(OpenableColumns.SIZE), null, null, null)?.use { cursor ->
-        if (cursor.moveToFirst()) {
-            val idx = cursor.getColumnIndex(OpenableColumns.SIZE)
-            if (idx >= 0 && !cursor.isNull(idx)) {
-                val size = cursor.getLong(idx)
-                if (size >= 0L) return size
+internal fun resolveFileSize(resolver: ContentResolver, uri: Uri): Long? {
+    runCatching {
+        resolver.query(uri, arrayOf(OpenableColumns.SIZE), null, null, null)?.use { cursor ->
+            if (cursor.moveToFirst()) {
+                val idx = cursor.getColumnIndex(OpenableColumns.SIZE)
+                if (idx >= 0 && !cursor.isNull(idx)) {
+                    val size = cursor.getLong(idx)
+                    if (size > 0L) return size
+                }
             }
         }
     }

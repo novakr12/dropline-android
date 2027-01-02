@@ -756,6 +756,7 @@
                             android:hint="Device name"
                             android:importantForAutofill="no"
                             android:inputType="text"
+                            android:maxLength="250"
                             android:maxLines="1"
                             android:paddingHorizontal="10dp"
                             android:paddingVertical="8dp"
